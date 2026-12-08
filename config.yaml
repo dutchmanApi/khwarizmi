@@ -1,0 +1,124 @@
+# Khwarizmi Closed-Loop Autonomous Code Synthesis & Verification Config
+# All model identifiers and runtime settings can be overridden via environment
+# variables prefixed with KHWARIZMI_ (e.g., KHWARIZMI_PRIMARY_MODEL_ID).
+
+project_name: "khwarizmi-agent"
+version: "0.1.0"
+stability_tag: "dev" # dev | rc | stable
+seed: 42
+
+models:
+  # Primary open-weights base or fine-tuned model for unconstrained code synthesis & analysis
+  primary_model_id: "Qwen/Qwen2.5-Coder-7B-Instruct"
+  # Optional secondary or joint-embedding semantic/structural reasoning validator model (null to disable)
+  validator_model_id: null
+  # Optional critic/evaluator model for AI-feedback reward scoring (null to use heuristic+validator critic)
+  rl_critic_model_id: null
+
+  quantization: "4bit" # 4bit | 8bit | none
+  torch_dtype: "auto" # auto | bfloat16 | float16 | float32
+  device_map: "auto"
+  trust_remote_code: false
+  max_seq_length: 4096
+  max_new_tokens: 1024
+  temperature: 0.2
+  top_p: 0.95
+
+  lora:
+    enabled: true
+    r: 16
+    lora_alpha: 32
+    lora_dropout: 0.05
+    bias: "none"
+    target_modules:
+      - "q_proj"
+      - "k_proj"
+      - "v_proj"
+      - "o_proj"
+      - "gate_proj"
+      - "up_proj"
+      - "down_proj"
+
+drive:
+  mount_point: "/content/drive"
+  project_root: "khwarizmi_agent"
+  local_fallback_root: "./.khwarizmi_workspace"
+  subdirs:
+    checkpoints: "checkpoints"
+    weights_and_adapters: "weights_and_adapters"
+    datasets: "datasets"
+    logs_and_audits: "logs_and_audits"
+    snapshots: "snapshots"
+    hf_cache: "weights_and_adapters/hf_cache"
+
+sandbox:
+  mode: "subprocess" # subprocess | docker
+  timeout_seconds: 15.0
+  max_memory_mb: 512
+  max_cpu_seconds: 10
+  max_file_size_mb: 16
+  max_processes: 32
+  network_disabled: true
+  docker_image: "python:3.11-slim"
+  enforce_ast_boundaries: true
+  blocked_imports:
+    - "ctypes"
+    - "socket"
+    - "http"
+    - "urllib"
+    - "requests"
+    - "subprocess"
+    - "shutil"
+    - "multiprocessing"
+    - "pty"
+  blocked_calls:
+    - "eval"
+    - "exec"
+    - "compile"
+    - "__import__"
+    - "os.system"
+    - "os.popen"
+    - "os.fork"
+    - "os.kill"
+
+validation:
+  enable_static_analysis: true
+  enable_dynamic_tests: true
+  enable_semantic_model: true
+  max_cyclomatic_complexity: 15
+  max_ast_depth: 25
+  weights:
+    sandbox_pass: 0.45
+    test_ratio: 0.20
+    static_quality: 0.15
+    semantic_alignment: 0.10
+    critic_reward: 0.10
+
+training:
+  algorithm: "grpo" # grpo | dpo | sft
+  max_refinement_steps: 3
+  num_generations_per_prompt: 4
+  learning_rate: 0.00001
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  gradient_accumulation_steps: 4
+  kl_beta: 0.04
+  clip_epsilon: 0.2
+  anchor_l2_weight: 0.01
+  replay_buffer_capacity: 2000
+  replay_ratio: 0.3
+  checkpoint_every_steps: 10
+  max_checkpoints_to_keep: 5
+  auto_resume: true
+
+tracking:
+  wandb_enabled: true
+  wandb_project: "khwarizmi-closed-loop"
+  wandb_entity: null
+  wandb_mode: "auto" # auto | online | offline | disabled
+  log_every_steps: 1
+
+snapshot:
+  archive_format: "tar.gz" # tar.gz | zip
+  include_hf_cache: false
+  require_stable_tag: false
