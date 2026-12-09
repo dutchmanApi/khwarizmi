@@ -8,6 +8,7 @@ a portable stable snapshot.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -15,11 +16,22 @@ from typing import Any, Dict, List, Optional
 
 
 def cell_1_install_dependencies(requirements_path: str = "requirements.txt") -> None:
-    """Colab Cell 1: Install project dependencies into the active Colab runtime."""
+    """Colab Cell 1: Install project dependencies without replacing Colab's PyTorch."""
     req = Path(requirements_path)
     if not req.exists():
         raise FileNotFoundError(f"Requirements file not found: {req}")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)])
+    # Colab already ships a CUDA-enabled PyTorch build. Reinstalling torch from
+    # PyPI can replace it with a CPU build or an incompatible CUDA build.
+    packages = [
+        line.strip()
+        for line in req.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+        and not line.lstrip().startswith("#")
+        and re.split(r"[<=>!~]", line.strip(), maxsplit=1)[0].strip().lower()
+        not in {"torch", "pytest"}
+    ]
+    if packages:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *packages])
 
 
 def cell_2_bootstrap_drive(config_path: str = "config.yaml") -> Dict[str, Any]:

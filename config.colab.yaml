@@ -1,0 +1,20 @@
+# Conservative defaults for a first Google Colab GPU run.
+# All unspecified settings come from the defaults in config/settings.py.
+project_name: "khwarizmi-agent-colab"
+
+models:
+  primary_model_id: "Qwen/Qwen2.5-Coder-7B-Instruct"
+  quantization: "4bit"
+  max_seq_length: 2048
+  max_new_tokens: 512
+
+training:
+  algorithm: "grpo"
+  max_refinement_steps: 2
+  num_generations_per_prompt: 2
+  checkpoint_every_steps: 1
+  auto_resume: true
+
+tracking:
+  wandb_enabled: false
+  wandb_mode: "disabled"

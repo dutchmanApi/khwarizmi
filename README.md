@@ -48,6 +48,8 @@ Swap models per project in [`config.yaml`](config.yaml) or via environment varia
 
 ## Setup & Usage
 
+For a ready-to-run Colab notebook and beginner setup, start with [`COLAB_GUIDE.md`](COLAB_GUIDE.md) and [`Khwarizmi_Colab.ipynb`](Khwarizmi_Colab.ipynb).
+
 ### 1. Local Setup & Verification
 
 ```bash
