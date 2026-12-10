@@ -339,7 +339,13 @@ def launch_gradio_chat(
 
     def _status_markdown() -> str:
         s = session.status_summary()
+        mode_badge = (
+            "**Mode:** `⚠️ STUB (Dummy Replies — set USE_STUB_CHAT = False in Colab Cell 7 for real AI)`"
+            if s["is_stub"]
+            else "**Mode:** `✅ LIVE MODEL`"
+        )
         return (
+            f"{mode_badge} | "
             f"**GPU:** `{s['gpu']['summary']}` | "
             f"**Model:** `{s['model_id']}` (`{s['quantization']}`) | "
             f"**Profile:** `{s['profile']}` (`ctx={s['ctx_size']}`, `temp={s['temperature']}`, `tools={s['enable_tools']}`)"
@@ -467,5 +473,7 @@ def launch_gradio_chat(
     }
     if "inline" in launch_params:
         launch_kwargs["inline"] = is_colab_runtime()
+    if "debug" in launch_params and is_colab_runtime():
+        launch_kwargs["debug"] = True
     demo.launch(**launch_kwargs)
     return demo
