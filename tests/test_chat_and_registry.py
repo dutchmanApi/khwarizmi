@@ -1,8 +1,11 @@
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from config.model_registry import (
     DEFAULT_MODEL_PRESET,
@@ -113,6 +116,28 @@ class TestChatAndModelRegistry(unittest.TestCase):
                 self.assertEqual(json.loads(lines[0])["role"], "user")
             finally:
                 orch.close()
+
+    def test_cell_1_install_dependencies_shows_progress(self) -> None:
+        import colab_cells
+
+        class _FakeProc:
+            def __init__(self, cmd, **kwargs) -> None:
+                self.stdout = io.StringIO(f"Collecting {cmd[-1]}\nSuccessfully installed mock\n")
+
+            def wait(self) -> int:
+                return 0
+
+        buf = io.StringIO()
+        with patch.object(colab_cells.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd, **kw)):
+            with redirect_stdout(buf):
+                colab_cells.cell_1_install_dependencies("requirements.txt", install_llama_cpp=True)
+
+        out = buf.getvalue()
+        self.assertIn("[1/3] Reading dependencies", out)
+        self.assertIn("[2/3] Installing Python packages", out)
+        self.assertIn("[3/3] Checking GPU & installing llama-cpp-python", out)
+        self.assertIn("Successfully installed mock", out)
+        self.assertIn("Setup & dependency installation finished", out)
 
 
 if __name__ == "__main__":

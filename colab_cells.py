@@ -12,14 +12,46 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
-def _install_llama_cpp(driver_cuda: tuple[int, ...]) -> None:
+def _run_pip_with_progress(args: List[str], label: str, verbose: bool = True) -> None:
+    """Run a pip command while streaming live progress lines to stdout."""
+    cmd = [sys.executable, "-m", "pip", *args]
+    if not verbose:
+        cmd.insert(3, "-q")
+        subprocess.check_call(cmd)
+        return
+
+    print(f"-> Running: {' '.join(cmd)}", flush=True)
+    start = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        text = line.rstrip("\n")
+        if text:
+            print(f"   {text}", flush=True)
+    rc = proc.wait()
+    elapsed = time.perf_counter() - start
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+    print(f"   Done: {label} ({elapsed:.1f}s)", flush=True)
+
+
+def _install_llama_cpp(driver_cuda: tuple[int, ...], verbose: bool = True) -> None:
     """Install llama-cpp-python using a CUDA-matched prebuilt wheel when possible."""
     try:
         import llama_cpp  # type: ignore  # noqa: F401
+
+        print("   llama-cpp-python is already installed; skipping.", flush=True)
         return
     except ImportError:
         pass
@@ -35,33 +67,38 @@ def _install_llama_cpp(driver_cuda: tuple[int, ...]) -> None:
         cu_tag = "cu121"
 
     wheel_index = f"https://abetlen.github.io/llama-cpp-python/whl/{cu_tag}"
+    print(
+        f"   Detected CUDA {major_minor[0]}.{major_minor[1]} -> trying prebuilt {cu_tag} wheel...",
+        flush=True,
+    )
     try:
-        subprocess.check_call(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "-q",
-                "llama-cpp-python",
-                "--extra-index-url",
-                wheel_index,
-            ]
+        _run_pip_with_progress(
+            ["install", "--progress-bar", "on", "llama-cpp-python", "--extra-index-url", wheel_index],
+            label=f"llama-cpp-python ({cu_tag})",
+            verbose=verbose,
         )
     except subprocess.CalledProcessError:
-        # Fallback to standard wheel/source build
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "llama-cpp-python"])
+        print("   Prebuilt CUDA wheel unavailable; falling back to standard pip install...", flush=True)
+        _run_pip_with_progress(
+            ["install", "--progress-bar", "on", "llama-cpp-python"],
+            label="llama-cpp-python (fallback)",
+            verbose=verbose,
+        )
 
 
 def cell_1_install_dependencies(
     requirements_path: str = "requirements.txt",
     install_llama_cpp: bool = True,
+    verbose: bool = True,
 ) -> None:
-    """Colab Cell 1: Install project dependencies without replacing Colab's PyTorch."""
+    """Colab Cell 1: Install project dependencies with live progress without replacing PyTorch."""
+    total_start = time.perf_counter()
     req = Path(requirements_path)
     if not req.exists():
         raise FileNotFoundError(f"Requirements file not found: {req}")
 
+    total_steps = 3 if install_llama_cpp else 2
+    print(f"[1/{total_steps}] Reading dependencies from {req}...", flush=True)
     packages = [
         line.strip()
         for line in req.read_text(encoding="utf-8").splitlines()
@@ -70,30 +107,53 @@ def cell_1_install_dependencies(
         and re.split(r"[<=>!~]", line.strip(), maxsplit=1)[0].strip().lower()
         not in {"torch", "pytest"}
     ]
+    print(
+        f"   Packages to install (keeping Colab PyTorch): {', '.join(packages) or 'none'}",
+        flush=True,
+    )
+
+    print(f"[2/{total_steps}] Installing Python packages...", flush=True)
     if packages:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *packages])
+        _run_pip_with_progress(
+            ["install", "--progress-bar", "on", *packages],
+            label="Python packages",
+            verbose=verbose,
+        )
+    else:
+        print("   No packages to install.", flush=True)
 
     if install_llama_cpp:
+        print(f"[3/{total_steps}] Checking GPU & installing llama-cpp-python (GGUF runtime)...", flush=True)
         from config.model_registry import get_gpu_info
 
         gpu = get_gpu_info()
+        print(f"   GPU status: {gpu.get('summary')}", flush=True)
         if gpu.get("ok"):
-            _install_llama_cpp(tuple(gpu.get("driver_cuda", (12, 4))))
+            _install_llama_cpp(tuple(gpu.get("driver_cuda", (12, 4))), verbose=verbose)
         else:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "llama-cpp-python"])
+            _run_pip_with_progress(
+                ["install", "--progress-bar", "on", "llama-cpp-python"],
+                label="llama-cpp-python (CPU)",
+                verbose=verbose,
+            )
+
+    total_elapsed = time.perf_counter() - total_start
+    print(f"Setup & dependency installation finished in {total_elapsed:.1f}s.", flush=True)
 
 
 def cell_2_bootstrap_drive(config_path: str = "config.yaml") -> Dict[str, Any]:
     """Colab Cell 2: Mount Google Drive and initialize persistent workspace layout."""
     from colab_bootstrap import bootstrap_workspace
 
+    print("[1/2] Mounting Google Drive & resolving workspace paths...", flush=True)
     ctx = bootstrap_workspace(config_path=config_path, mount_drive=True)
-    print(f"Workspace Root : {ctx.paths.root}")
-    print(f"Drive Mounted  : {ctx.paths.is_drive_mounted}")
-    print(f"Model Preset   : {ctx.config.models.model_preset}")
-    print(f"Primary Model  : {ctx.config.models.primary_model_id}")
-    print(f"GGUF Quant     : {ctx.config.models.gguf_quant}")
-    print(f"Active Profile : {ctx.config.models.active_profile}")
+    print("[2/2] Persistent workspace ready:", flush=True)
+    print(f"   Workspace Root : {ctx.paths.root}", flush=True)
+    print(f"   Drive Mounted  : {ctx.paths.is_drive_mounted}", flush=True)
+    print(f"   Model Preset   : {ctx.config.models.model_preset}", flush=True)
+    print(f"   Primary Model  : {ctx.config.models.primary_model_id}", flush=True)
+    print(f"   GGUF Quant     : {ctx.config.models.gguf_quant}", flush=True)
+    print(f"   Active Profile : {ctx.config.models.active_profile}", flush=True)
     return ctx.runtime_info
 
 
