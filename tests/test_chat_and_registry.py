@@ -237,6 +237,45 @@ class TestChatAndModelRegistry(unittest.TestCase):
             self.assertEqual(resolved, blob.resolve())
             self.assertTrue(use_mmap)
 
+    def test_gguf_reasoning_fallback_and_unload_close(self) -> None:
+        from models.llama_server import _parse_cuda_ver_from_name, is_valid_gguf
+        from models.loader import ModelRoleHandle
+
+        class _MockServer:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def create_chat_completion(self, messages, **kwargs):
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "Step 1: analyze input",
+                            }
+                        }
+                    ]
+                }
+
+            def close(self) -> None:
+                self.closed = True
+
+        srv = _MockServer()
+        handle = ModelRoleHandle(role="primary", model_id="mock-gguf", model=srv, is_gguf=True)
+        out = handle.chat([{"role": "user", "content": "hi"}])
+        self.assertIn("[Reasoning]", out)
+        self.assertIn("Step 1: analyze input", out)
+
+        handle.unload()
+        self.assertTrue(srv.closed)
+        self.assertIsNone(handle.model)
+
+        self.assertEqual(_parse_cuda_ver_from_name("llama-b13132-bin-ubuntu-cuda-12.8-x64.tar.gz"), (12, 8))
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "tiny.gguf"
+            bad.write_bytes(b"GGUF" + b"\x00" * 10)
+            self.assertFalse(is_valid_gguf(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

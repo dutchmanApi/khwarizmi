@@ -57,7 +57,21 @@ def _run_pip_with_progress(
 
 
 def _install_llama_cpp(driver_cuda: tuple[int, ...], verbose: bool = True) -> None:
-    """Install llama-cpp-python using a CUDA-matched wheel or CUDA source build."""
+    """Ensure fast CUDA GGUF runtime (prebuilt llama-server on Linux GPU, else llama-cpp-python)."""
+    if sys.platform.startswith("linux"):
+        try:
+            from models.llama_server import ensure_llama_server_binary
+
+            print(
+                f"   Detected CUDA {driver_cuda[0]}.{driver_cuda[1]} -> ensuring prebuilt CUDA llama-server binary...",
+                flush=True,
+            )
+            server_bin, _ = ensure_llama_server_binary()
+            print(f"   Ready: {server_bin}", flush=True)
+            return
+        except Exception as exc:
+            print(f"   Prebuilt llama-server setup failed ({exc}); falling back to llama-cpp-python...", flush=True)
+
     try:
         import llama_cpp  # type: ignore
 

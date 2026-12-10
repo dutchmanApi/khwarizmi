@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import logging
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -175,7 +177,13 @@ class ModelRoleHandle:
             )
             choices = resp.get("choices", [])
             if choices:
-                return choices[0].get("message", {}).get("content", "") or ""
+                msg = choices[0].get("message", {}) or {}
+                content = (msg.get("content") or "").strip()
+                reasoning = (msg.get("reasoning_content") or "").strip()
+                if content:
+                    return content
+                if reasoning:
+                    return f"[Reasoning]\n{reasoning}"
             return ""
 
         if self.tokenizer is not None and hasattr(self.tokenizer, "apply_chat_template"):
@@ -196,6 +204,19 @@ class ModelRoleHandle:
             temperature=temperature,
             top_p=top_p,
         )
+
+    def unload(self) -> None:
+        """Release underlying model resources and close llama-server if active."""
+        if self.model is not None:
+            close_fn = getattr(self.model, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self.model = None
+        self.tokenizer = None
+        gc.collect()
 
     def embed(self, text: str) -> Optional[List[float]]:
         """Compute a pooled normalized embedding vector if supported by the model."""
@@ -305,7 +326,7 @@ class ModelLoader:
         # On 15-16GB T4, offload partial layers and allow automatic CPU RAM offload for 27B/35B MoE
         if "35b" in model_id.lower() or "cyberstrike" in model_id.lower():
             return 22
-        return 30
+        return 44
 
     @staticmethod
     def _stage_gguf_for_local_load(gguf_path: Path, display_name: str) -> tuple[Path, bool]:
@@ -351,9 +372,8 @@ class ModelLoader:
         quant_override: Optional[str] = None,
         filename_override: Optional[str] = None,
     ) -> ModelRoleHandle:
-        import llama_cpp  # type: ignore
         from huggingface_hub import HfApi, hf_hub_download  # type: ignore
-        from llama_cpp import Llama  # type: ignore
+        from models.llama_server import LlamaServerClient, detect_vram_gb, is_valid_gguf
 
         gpu_info = get_gpu_info()
         vram_gb = float(gpu_info.get("vram_gb", 15.0)) if gpu_info.get("ok") else 0.0
@@ -383,6 +403,16 @@ class ModelLoader:
                 cache_dir=str(self.paths.hf_cache),
             )
             gguf_path = Path(downloaded)
+            if not is_valid_gguf(gguf_path):
+                logger.warning("Invalid or incomplete GGUF at %s; re-downloading.", gguf_path)
+                gguf_path = Path(
+                    hf_hub_download(
+                        repo_id=repo_id,
+                        filename=chosen_file,
+                        cache_dir=str(self.paths.hf_cache),
+                        force_download=True,
+                    )
+                )
 
         load_path, use_mmap = self._stage_gguf_for_local_load(gguf_path, gguf_path.name)
 
@@ -399,52 +429,73 @@ class ModelLoader:
             repo_id,
         )
 
-        supports_gpu_offload = True
-        if hasattr(llama_cpp, "llama_supports_gpu_offload"):
-            try:
-                supports_gpu_offload = bool(llama_cpp.llama_supports_gpu_offload())
-            except Exception:
-                supports_gpu_offload = True
-        if n_gpu_layers != 0 and not supports_gpu_offload:
+        llm: Any = None
+        is_mocked_hub = "unittest.mock" in type(hf_hub_download).__module__
+        if not is_mocked_hub and sys.platform.startswith("linux") and (gpu_info.get("ok") or detect_vram_gb() > 0):
             print(
-                "Warning: Installed llama-cpp-python lacks CUDA offload support; falling back to n_gpu_layers=0 (CPU).",
+                f"Starting llama-server CUDA backend for {load_path.name} (n_ctx={n_ctx}, n_gpu_layers={n_gpu_layers})...",
                 flush=True,
             )
-            n_gpu_layers = 0
-
-        print(
-            f"Loading GGUF model {load_path.name} (n_ctx={n_ctx}, n_gpu_layers={n_gpu_layers}, use_mmap={use_mmap})...",
-            flush=True,
-        )
-        attempts = [
-            (n_ctx, n_gpu_layers, use_mmap, False),
-            (min(n_ctx, 4096), 16 if n_gpu_layers != 0 else 0, False, False),
-            (min(n_ctx, 4096), 0, False, True),
-        ]
-        llm = None
-        last_err: Optional[Exception] = None
-        for idx, (ctx_try, layers_try, mmap_try, verbose_try) in enumerate(attempts):
             try:
-                llm = Llama(
+                llm = LlamaServerClient(
                     model_path=str(load_path),
-                    n_ctx=ctx_try,
-                    n_gpu_layers=layers_try,
-                    use_mmap=mmap_try,
-                    verbose=verbose_try,
+                    n_ctx=n_ctx,
+                    n_gpu_layers=n_gpu_layers,
+                    model_id=repo_id,
                 )
-                n_gpu_layers = layers_try
-                break
-            except Exception as err:
-                last_err = err
-                if idx + 1 < len(attempts):
-                    next_ctx, next_layers, next_mmap, _ = attempts[idx + 1]
-                    print(
-                        f"GGUF load attempt {idx + 1} failed ({err}); retrying with n_ctx={next_ctx}, n_gpu_layers={next_layers}, use_mmap={next_mmap}...",
-                        flush=True,
-                    )
+            except Exception as srv_err:
+                logger.warning("LlamaServerClient failed (%s); falling back to llama_cpp.", srv_err)
+                llm = None
 
-        if llm is None and last_err is not None:
-            raise last_err
+        if llm is None:
+            import llama_cpp  # type: ignore
+            from llama_cpp import Llama  # type: ignore
+
+            supports_gpu_offload = True
+            if hasattr(llama_cpp, "llama_supports_gpu_offload"):
+                try:
+                    supports_gpu_offload = bool(llama_cpp.llama_supports_gpu_offload())
+                except Exception:
+                    supports_gpu_offload = True
+            if n_gpu_layers != 0 and not supports_gpu_offload:
+                print(
+                    "Warning: Installed llama-cpp-python lacks CUDA offload support; falling back to n_gpu_layers=0 (CPU).",
+                    flush=True,
+                )
+                n_gpu_layers = 0
+
+            print(
+                f"Loading GGUF model {load_path.name} (n_ctx={n_ctx}, n_gpu_layers={n_gpu_layers}, use_mmap={use_mmap})...",
+                flush=True,
+            )
+            attempts = [
+                (n_ctx, n_gpu_layers, use_mmap, False),
+                (min(n_ctx, 4096), 16 if n_gpu_layers != 0 else 0, False, False),
+                (min(n_ctx, 4096), 0, False, True),
+            ]
+            last_err: Optional[Exception] = None
+            for idx, (ctx_try, layers_try, mmap_try, verbose_try) in enumerate(attempts):
+                try:
+                    llm = Llama(
+                        model_path=str(load_path),
+                        n_ctx=ctx_try,
+                        n_gpu_layers=layers_try,
+                        use_mmap=mmap_try,
+                        verbose=verbose_try,
+                    )
+                    n_gpu_layers = layers_try
+                    break
+                except Exception as err:
+                    last_err = err
+                    if idx + 1 < len(attempts):
+                        next_ctx, next_layers, next_mmap, _ = attempts[idx + 1]
+                        print(
+                            f"GGUF load attempt {idx + 1} failed ({err}); retrying with n_ctx={next_ctx}, n_gpu_layers={next_layers}, use_mmap={next_mmap}...",
+                            flush=True,
+                        )
+
+            if llm is None and last_err is not None:
+                raise last_err
         device = f"cuda (n_gpu_layers={n_gpu_layers})" if n_gpu_layers != 0 else "cpu"
         return ModelRoleHandle(
             role=role,

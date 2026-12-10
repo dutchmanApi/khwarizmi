@@ -125,11 +125,14 @@ class ChatSession:
             vram_gb=vram,
         )
 
-        # Free previous model memory cleanly before loading next model
-        old_model = getattr(self.primary_model, "model", None)
-        self.primary_model.model = None  # type: ignore[assignment]
-        del old_model
-        gc.collect()
+        # Free previous model memory / stop llama-server cleanly before loading next model
+        if hasattr(self.primary_model, "unload"):
+            self.primary_model.unload()
+        else:
+            old_model = getattr(self.primary_model, "model", None)
+            self.primary_model.model = None  # type: ignore[assignment]
+            del old_model
+            gc.collect()
         try:
             import torch  # type: ignore
 
