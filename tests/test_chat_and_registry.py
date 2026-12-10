@@ -210,6 +210,17 @@ class TestChatAndModelRegistry(unittest.TestCase):
             self.assertEqual(metrics.step, 1)
             logger.finish()
 
+    def test_find_free_port_skips_occupied_port(self) -> None:
+        import socket
+        from chat.session import _find_free_port
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            busy_port = occupied.getsockname()[1]
+            chosen = _find_free_port(preferred_port=busy_port, max_tries=20)
+            self.assertNotEqual(chosen, busy_port)
+            self.assertGreater(chosen, busy_port)
+
 
 if __name__ == "__main__":
     unittest.main()

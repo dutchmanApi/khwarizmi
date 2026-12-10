@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import json
+import socket
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -309,19 +310,49 @@ def run_cli_chat(session: ChatSession) -> None:
             )
 
 
+_ACTIVE_GRADIO_DEMO: Any = None
+
+
+def _find_free_port(preferred_port: int = 7860, max_tries: int = 100) -> int:
+    """Return preferred_port if available, otherwise scan upward for an open TCP port."""
+    for offset in range(max_tries):
+        port = preferred_port + offset
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return 0
+
+
 def launch_gradio_chat(
     session: ChatSession,
     share: Optional[bool] = None,
-    server_port: int = 7860,
+    server_port: Optional[int] = None,
     prevent_thread_lock: bool = False,
 ) -> Any:
     """Launch an interactive Gradio web chat UI with model & profile selectors."""
+    global _ACTIVE_GRADIO_DEMO
     try:
         import gradio as gr  # type: ignore
     except ImportError as exc:
         raise ImportError(
             "Gradio is not installed. Run `pip install gradio` or use `--mode chat` for CLI chat."
         ) from exc
+
+    # Close any previously running Gradio instance in this notebook/process before re-launching
+    if _ACTIVE_GRADIO_DEMO is not None:
+        try:
+            _ACTIVE_GRADIO_DEMO.close()
+        except Exception:
+            pass
+        _ACTIVE_GRADIO_DEMO = None
+    if hasattr(gr, "close_all"):
+        try:
+            gr.close_all()
+        except Exception:
+            pass
 
     from colab_bootstrap import is_colab_runtime
 
@@ -465,15 +496,17 @@ def launch_gradio_chat(
         verify_btn.click(_on_verify_last, outputs=[verif_out])
         clear_btn.click(_on_clear, outputs=[chatbot, verif_out])
 
+    chosen_port = _find_free_port(server_port or 7860)
     launch_params = inspect.signature(demo.launch).parameters
     launch_kwargs: Dict[str, Any] = {
         "share": use_share,
-        "server_port": server_port,
+        "server_port": chosen_port if chosen_port > 0 else None,
         "prevent_thread_lock": prevent_thread_lock,
     }
     if "inline" in launch_params:
         launch_kwargs["inline"] = is_colab_runtime()
     if "debug" in launch_params and is_colab_runtime():
         launch_kwargs["debug"] = True
+    _ACTIVE_GRADIO_DEMO = demo
     demo.launch(**launch_kwargs)
     return demo
