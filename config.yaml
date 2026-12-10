@@ -8,8 +8,17 @@ stability_tag: "dev" # dev | rc | stable
 seed: 42
 
 models:
-  # Primary open-weights base or fine-tuned model for unconstrained code synthesis & analysis
-  primary_model_id: "Qwen/Qwen2.5-Coder-7B-Instruct"
+  # Selectable model preset: cyberneurova27b | coder27b | cyberstrike | custom
+  model_preset: "cyberneurova27b"
+  # Primary open-weights base, GGUF, or fine-tuned model identifier
+  primary_model_id: "cyberneurova/cyberneurova-Qwen3.8-27B-GGUF"
+  # GGUF quantization selector: AUTO (Q2_K on T4 / Q4_K_M on 24GB+), IQ3_S3, Q4_K_M, Q2_K
+  gguf_quant: "AUTO"
+  gguf_filename: null
+  n_gpu_layers: -1
+  # Assistant profile: coding | cybersecurity | combined | general
+  active_profile: "combined"
+  auto_tune_from_gpu: true
   # Optional secondary or joint-embedding semantic/structural reasoning validator model (null to disable)
   validator_model_id: null
   # Optional critic/evaluator model for AI-feedback reward scoring (null to use heuristic+validator critic)
@@ -19,8 +28,8 @@ models:
   torch_dtype: "auto" # auto | bfloat16 | float16 | float32
   device_map: "auto"
   trust_remote_code: false
-  max_seq_length: 4096
-  max_new_tokens: 1024
+  max_seq_length: 8192
+  max_new_tokens: 2048
   temperature: 0.2
   top_p: 0.95
 

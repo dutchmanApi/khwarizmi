@@ -1,13 +1,14 @@
-"""Runnable Google Colab cell entry points for interactive notebook execution.
+"""Runnable Google Colab cell entry points for interactive setup, model selection, chat, and training.
 
 Copy each cell function (or call them sequentially in Colab cells) to mount Drive,
-initialize persistent directories, run closed-loop training/refinement, and export
-a portable stable snapshot.
+install CUDA-compatible dependencies (including llama-cpp-python for GGUF models),
+select a model & profile, chat with the AI, run closed-loop training, and export snapshots.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -15,13 +16,52 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
-def cell_1_install_dependencies(requirements_path: str = "requirements.txt") -> None:
+def _install_llama_cpp(driver_cuda: tuple[int, ...]) -> None:
+    """Install llama-cpp-python using a CUDA-matched prebuilt wheel when possible."""
+    try:
+        import llama_cpp  # type: ignore  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    major_minor = (driver_cuda[0], driver_cuda[1]) if len(driver_cuda) >= 2 else (12, 4)
+    if major_minor >= (12, 4):
+        cu_tag = "cu124"
+    elif major_minor >= (12, 2):
+        cu_tag = "cu122"
+    elif major_minor >= (12, 1):
+        cu_tag = "cu121"
+    else:
+        cu_tag = "cu121"
+
+    wheel_index = f"https://abetlen.github.io/llama-cpp-python/whl/{cu_tag}"
+    try:
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "llama-cpp-python",
+                "--extra-index-url",
+                wheel_index,
+            ]
+        )
+    except subprocess.CalledProcessError:
+        # Fallback to standard wheel/source build
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "llama-cpp-python"])
+
+
+def cell_1_install_dependencies(
+    requirements_path: str = "requirements.txt",
+    install_llama_cpp: bool = True,
+) -> None:
     """Colab Cell 1: Install project dependencies without replacing Colab's PyTorch."""
     req = Path(requirements_path)
     if not req.exists():
         raise FileNotFoundError(f"Requirements file not found: {req}")
-    # Colab already ships a CUDA-enabled PyTorch build. Reinstalling torch from
-    # PyPI can replace it with a CPU build or an incompatible CUDA build.
+
     packages = [
         line.strip()
         for line in req.read_text(encoding="utf-8").splitlines()
@@ -33,6 +73,15 @@ def cell_1_install_dependencies(requirements_path: str = "requirements.txt") -> 
     if packages:
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *packages])
 
+    if install_llama_cpp:
+        from config.model_registry import get_gpu_info
+
+        gpu = get_gpu_info()
+        if gpu.get("ok"):
+            _install_llama_cpp(tuple(gpu.get("driver_cuda", (12, 4))))
+        else:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "llama-cpp-python"])
+
 
 def cell_2_bootstrap_drive(config_path: str = "config.yaml") -> Dict[str, Any]:
     """Colab Cell 2: Mount Google Drive and initialize persistent workspace layout."""
@@ -41,10 +90,86 @@ def cell_2_bootstrap_drive(config_path: str = "config.yaml") -> Dict[str, Any]:
     ctx = bootstrap_workspace(config_path=config_path, mount_drive=True)
     print(f"Workspace Root : {ctx.paths.root}")
     print(f"Drive Mounted  : {ctx.paths.is_drive_mounted}")
+    print(f"Model Preset   : {ctx.config.models.model_preset}")
     print(f"Primary Model  : {ctx.config.models.primary_model_id}")
-    print(f"Validator Model: {ctx.config.models.validator_model_id}")
-    print(f"RL Critic Model: {ctx.config.models.rl_critic_model_id}")
+    print(f"GGUF Quant     : {ctx.config.models.gguf_quant}")
+    print(f"Active Profile : {ctx.config.models.active_profile}")
     return ctx.runtime_info
+
+
+def cell_select_model_and_profile(
+    model_preset: str = "cyberneurova27b",
+    profile: str = "combined",
+    config_path: str = "config.colab.yaml",
+) -> Dict[str, Any]:
+    """Colab helper: Select one of the 3 GGUF model presets and a hardware-tuned profile."""
+    from config.model_registry import (
+        MODEL_PRESETS,
+        get_best_profiles,
+        get_gpu_info,
+        resolve_model_selection,
+    )
+    from config.settings import load_config, save_config
+
+    gpu = get_gpu_info()
+    vram = float(gpu.get("vram_gb") or 15.0) if gpu.get("ok") else 15.0
+    profiles = get_best_profiles(vram_gb=vram)
+    if profile not in profiles:
+        raise ValueError(f"Unknown profile '{profile}'. Valid: {list(profiles.keys())}")
+
+    resolved = resolve_model_selection(model_preset, vram_gb=vram)
+    os.environ["KHWARIZMI_MODEL_PRESET"] = resolved["preset_key"]
+    os.environ["KHWARIZMI_PRIMARY_MODEL_ID"] = resolved["repo"]
+    os.environ["KHWARIZMI_GGUF_QUANT"] = resolved["quant"]
+    os.environ["KHWARIZMI_ACTIVE_PROFILE"] = profile
+
+    cfg = load_config(config_path)
+    prof_cfg = profiles[profile]
+    cfg.models.model_preset = resolved["preset_key"]
+    cfg.models.primary_model_id = resolved["repo"]
+    cfg.models.gguf_quant = resolved["quant"]
+    cfg.models.active_profile = profile
+    cfg.models.max_seq_length = int(prof_cfg["ctx_size"])
+    cfg.models.max_new_tokens = int(prof_cfg["max_tokens"])
+    cfg.models.temperature = float(prof_cfg["temperature"])
+    save_config(cfg, config_path)
+
+    summary = {
+        "gpu": gpu,
+        "selected_model": resolved,
+        "available_models": list(MODEL_PRESETS.keys()),
+        "selected_profile": {"key": profile, **prof_cfg},
+    }
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
+def cell_chat_with_ai(
+    config_path: str = "config.colab.yaml",
+    model_preset: Optional[str] = None,
+    profile: Optional[str] = None,
+    use_ui: bool = True,
+    use_stub: bool = False,
+) -> Any:
+    """Colab Cell: Launch interactive AI chat (Gradio web UI or terminal REPL)."""
+    from chat.session import launch_gradio_chat, run_cli_chat
+    from main import KhwarizmiOrchestrator
+
+    orch = KhwarizmiOrchestrator(
+        config_path=config_path,
+        use_stub=use_stub,
+        mount_drive=True,
+        model_preset=model_preset,
+        profile=profile,
+    )
+    session = orch.create_chat_session(use_stub=use_stub)
+    if use_ui:
+        return launch_gradio_chat(session, share=True, prevent_thread_lock=False)
+    try:
+        run_cli_chat(session)
+    finally:
+        orch.close()
+    return session
 
 
 def cell_3_run_closed_loop(

@@ -8,6 +8,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from config.model_registry import (
+    DEFAULT_MODEL_PRESET,
+    DEFAULT_MODEL_REPO,
+    MODEL_PRESETS,
+    resolve_model_selection,
+)
+
 try:
     import yaml  # type: ignore
 except ImportError:  # pragma: no cover - fallback parser handles environments without PyYAML
@@ -172,15 +179,21 @@ class LoRAConfig:
 
 @dataclass
 class ModelConfig:
-    primary_model_id: str = "Qwen/Qwen2.5-Coder-7B-Instruct"
+    primary_model_id: str = DEFAULT_MODEL_REPO
+    model_preset: str = DEFAULT_MODEL_PRESET
+    gguf_quant: str = "AUTO"
+    gguf_filename: Optional[str] = None
+    n_gpu_layers: int = -1
+    active_profile: str = "combined"
+    auto_tune_from_gpu: bool = True
     validator_model_id: Optional[str] = None
     rl_critic_model_id: Optional[str] = None
     quantization: str = "4bit"
     torch_dtype: str = "auto"
     device_map: str = "auto"
     trust_remote_code: bool = False
-    max_seq_length: int = 4096
-    max_new_tokens: int = 1024
+    max_seq_length: int = 8192
+    max_new_tokens: int = 2048
     temperature: float = 0.2
     top_p: float = 0.95
     lora: LoRAConfig = field(default_factory=LoRAConfig)
@@ -374,6 +387,10 @@ def _apply_env_overrides(cfg: AgentConfig) -> None:
         "KHWARIZMI_PROJECT_NAME": ("project_name",),
         "KHWARIZMI_VERSION": ("version",),
         "KHWARIZMI_STABILITY_TAG": ("stability_tag",),
+        "KHWARIZMI_MODEL_PRESET": ("models", "model_preset"),
+        "KHWARIZMI_GGUF_QUANT": ("models", "gguf_quant"),
+        "KHWARIZMI_GGUF_FILENAME": ("models", "gguf_filename"),
+        "KHWARIZMI_ACTIVE_PROFILE": ("models", "active_profile"),
         "KHWARIZMI_PRIMARY_MODEL_ID": ("models", "primary_model_id"),
         "KHWARIZMI_VALIDATOR_MODEL_ID": ("models", "validator_model_id"),
         "KHWARIZMI_RL_CRITIC_MODEL_ID": ("models", "rl_critic_model_id"),
@@ -396,6 +413,18 @@ def _apply_env_overrides(cfg: AgentConfig) -> None:
             for part in attr_path[:-1]:
                 target = getattr(target, part)
             setattr(target, attr_path[-1], parsed)
+
+    # If a preset override was supplied without an explicit primary_model_id override, sync repo
+    if "KHWARIZMI_MODEL_PRESET" in env and "KHWARIZMI_PRIMARY_MODEL_ID" not in env:
+        preset = cfg.models.model_preset
+        if preset in MODEL_PRESETS:
+            resolved = resolve_model_selection(preset, quant_override=env.get("KHWARIZMI_GGUF_QUANT"))
+            cfg.models.primary_model_id = resolved["repo"]
+            if "KHWARIZMI_GGUF_QUANT" not in env:
+                cfg.models.gguf_quant = MODEL_PRESETS[preset]["quant"]
+
+    if "KHWARIZMI_N_GPU_LAYERS" in env:
+        cfg.models.n_gpu_layers = int(env["KHWARIZMI_N_GPU_LAYERS"])
 
     if "KHWARIZMI_SANDBOX_TIMEOUT" in env:
         cfg.sandbox.timeout_seconds = float(env["KHWARIZMI_SANDBOX_TIMEOUT"])
@@ -438,12 +467,26 @@ def _build_dataclass(cls: type, data: Optional[Dict[str, Any]]) -> Any:
 def load_config(config_path: str | Path = "config.yaml") -> AgentConfig:
     """Load AgentConfig from a YAML file and overlay KHWARIZMI_* environment variables."""
     path = Path(config_path)
+    raw_models: Dict[str, Any] = {}
     if path.exists():
         raw = _load_yaml_dict(path)
+        raw_models = raw.get("models", {}) if isinstance(raw.get("models"), dict) else {}
         cfg = _build_dataclass(AgentConfig, raw)
         cfg.config_path = str(path.resolve())
     else:
         cfg = AgentConfig()
+
+    # If YAML sets model_preset without primary_model_id, resolve repo & quant from preset
+    if (
+        "model_preset" in raw_models
+        and "primary_model_id" not in raw_models
+        and cfg.models.model_preset in MODEL_PRESETS
+    ):
+        preset = MODEL_PRESETS[cfg.models.model_preset]
+        cfg.models.primary_model_id = preset["repo"]
+        if "gguf_quant" not in raw_models:
+            cfg.models.gguf_quant = preset["quant"]
+
     _apply_env_overrides(cfg)
     _validate_config(cfg)
     return cfg

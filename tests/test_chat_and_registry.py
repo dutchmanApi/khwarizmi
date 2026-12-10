@@ -1,0 +1,119 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from config.model_registry import (
+    DEFAULT_MODEL_PRESET,
+    DEFAULT_MODEL_REPO,
+    MODEL_PRESETS,
+    get_best_profiles,
+    get_gpu_info,
+    is_gguf_model_id,
+    resolve_model_selection,
+    select_gguf_filename,
+)
+from config.settings import load_config
+from main import KhwarizmiOrchestrator
+
+
+class TestChatAndModelRegistry(unittest.TestCase):
+    def test_default_model_and_presets(self) -> None:
+        self.assertEqual(DEFAULT_MODEL_PRESET, "cyberneurova27b")
+        self.assertEqual(DEFAULT_MODEL_REPO, "cyberneurova/cyberneurova-Qwen3.8-27B-GGUF")
+        self.assertEqual(set(MODEL_PRESETS.keys()), {"coder27b", "cyberstrike", "cyberneurova27b"})
+
+        cfg = load_config("config.yaml")
+        self.assertEqual(cfg.models.primary_model_id, DEFAULT_MODEL_REPO)
+        self.assertEqual(cfg.models.model_preset, "cyberneurova27b")
+
+    def test_auto_quant_and_gguf_filename_selection(self) -> None:
+        t4_sel = resolve_model_selection("cyberneurova27b", vram_gb=15.0)
+        self.assertEqual(t4_sel["quant"], "Q2_K")
+        self.assertEqual(t4_sel["repo"], DEFAULT_MODEL_REPO)
+
+        a100_sel = resolve_model_selection("cyberneurova27b", vram_gb=40.0)
+        self.assertEqual(a100_sel["quant"], "Q4_K_M")
+
+        coder_sel = resolve_model_selection("coder27b", vram_gb=15.0)
+        self.assertEqual(coder_sel["quant"], "IQ3_S3")
+        self.assertTrue(is_gguf_model_id(coder_sel["repo"]))
+
+        files = [
+            "README.md",
+            "model-Q2_K.gguf",
+            "model-IQ3_S3.gguf",
+            "model-Q4_K_M.gguf",
+        ]
+        self.assertEqual(select_gguf_filename(files, "Q2_K"), "model-Q2_K.gguf")
+        self.assertEqual(select_gguf_filename(files, "IQ3_S3"), "model-IQ3_S3.gguf")
+        self.assertEqual(select_gguf_filename(files, "Q4_K_M"), "model-Q4_K_M.gguf")
+
+    def test_gpu_info_and_best_profiles(self) -> None:
+        gpu = get_gpu_info()
+        self.assertIn("ok", gpu)
+        self.assertIn("vram_gb", gpu)
+        self.assertIn("driver_cuda", gpu)
+
+        t4_profiles = get_best_profiles(vram_gb=15.0)
+        self.assertEqual(t4_profiles["coding"]["ctx_size"], 8192)
+        self.assertEqual(t4_profiles["combined"]["model_preset"], "coder27b")
+        self.assertFalse(t4_profiles["general"]["enable_tools"])
+
+        l4_profiles = get_best_profiles(vram_gb=24.0)
+        self.assertEqual(l4_profiles["coding"]["ctx_size"], 32768)
+        self.assertEqual(l4_profiles["combined"]["model_preset"], "cyberstrike")
+
+    def test_env_preset_override_updates_primary_model(self) -> None:
+        old_env = os.environ.copy()
+        try:
+            os.environ["KHWARIZMI_MODEL_PRESET"] = "cyberstrike"
+            cfg = load_config("config.yaml")
+            self.assertEqual(
+                cfg.models.primary_model_id,
+                "huihui-ai/Huihui-CyberStrike-OffSec-35B-abliterated-GGUF",
+            )
+            self.assertEqual(cfg.models.gguf_quant, "Q4_K_M")
+        finally:
+            os.environ.clear()
+            os.environ.update(old_env)
+
+    def test_chat_session_turns_model_switch_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                f"drive:\n  local_fallback_root: {tmp}\ntracking:\n  wandb_mode: disabled\n",
+                encoding="utf-8",
+            )
+            orch = KhwarizmiOrchestrator(config_path=cfg_path, use_stub=True, mount_drive=False)
+            try:
+                session = orch.create_chat_session(use_stub=True)
+                self.assertEqual(session.primary_model.model_id, DEFAULT_MODEL_REPO)
+
+                res = session.send_message("Write a solve(x) helper", auto_verify_code=True)
+                self.assertIn("def solve", res["reply"])
+                self.assertIsNotNone(res["verification"])
+                self.assertTrue(res["verification"]["passed"])
+
+                switched = session.switch_model("coder27b")
+                self.assertEqual(
+                    switched["repo"],
+                    "huihui-ai/Huihui-Qwen3.8-27B-Coder390-EfficientThink-abliterated-GGUF",
+                )
+                self.assertEqual(session.primary_model.model_id, switched["repo"])
+
+                prof = session.set_profile("cybersecurity")
+                self.assertEqual(prof["label"], "CyberSec")
+                self.assertEqual(session.active_profile, "cybersecurity")
+
+                self.assertTrue(session.history_path.exists())
+                lines = session.history_path.read_text(encoding="utf-8").strip().splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(json.loads(lines[0])["role"], "user")
+            finally:
+                orch.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

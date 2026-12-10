@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from chat.session import ChatSession, launch_gradio_chat, run_cli_chat
 from colab_bootstrap import bootstrap_workspace
+from config.model_registry import MODEL_PRESETS, resolve_model_selection
 from models.loader import ModelLoader
 from snapshot.packager import SnapshotPackager
 from tracking.logger import TelemetryLogger
@@ -66,10 +68,20 @@ class KhwarizmiOrchestrator:
         config_path: str | Path = "config.yaml",
         use_stub: bool = False,
         mount_drive: bool = True,
+        model_preset: Optional[str] = None,
+        profile: Optional[str] = None,
     ) -> None:
         self.ctx = bootstrap_workspace(config_path=config_path, mount_drive=mount_drive)
         self.config = self.ctx.config
         self.paths = self.ctx.paths
+
+        if model_preset:
+            resolved = resolve_model_selection(model_preset)
+            self.config.models.model_preset = resolved["preset_key"]
+            self.config.models.primary_model_id = resolved["repo"]
+            self.config.models.gguf_quant = resolved["quant"]
+        if profile:
+            self.config.models.active_profile = profile
 
         self.ckpt_manager = CheckpointManager(self.config, self.paths)
         latest = self.ckpt_manager.discover_latest_checkpoint() if self.config.training.auto_resume else None
@@ -151,6 +163,17 @@ class KhwarizmiOrchestrator:
             "diagnostics": best_attempt.report.diagnostics,
         }
 
+    def create_chat_session(self, use_stub: bool = False) -> ChatSession:
+        """Create an interactive multi-turn ChatSession bound to the active model & validator."""
+        return ChatSession(
+            config=self.config,
+            paths=self.paths,
+            primary_model=self.bundle.primary,
+            validator=self.validator,
+            telemetry_logger=self.logger,
+            use_stub=use_stub,
+        )
+
     def close(self) -> None:
         self.logger.finish()
 
@@ -160,10 +183,23 @@ def main() -> None:
     parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
     parser.add_argument(
         "--mode",
-        choices=["train", "infer", "verify", "snapshot"],
+        choices=["train", "infer", "chat", "verify", "snapshot"],
         default="verify",
         help="Execution mode",
     )
+    parser.add_argument(
+        "--model-preset",
+        choices=list(MODEL_PRESETS.keys()),
+        default=None,
+        help="Select one of the configured GGUF model presets (default from config)",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["coding", "cybersecurity", "combined", "general"],
+        default=None,
+        help="Select assistant profile",
+    )
+    parser.add_argument("--ui", action="store_true", help="Launch Gradio web chat UI in --mode chat")
     parser.add_argument("--tasks", default=None, help="Path to JSONL tasks file for training")
     parser.add_argument("--prompt", default=None, help="Prompt string for infer mode")
     parser.add_argument("--tests", default=None, help="Optional test assertions for infer mode")
@@ -179,7 +215,12 @@ def main() -> None:
         print(json.dumps({"archive": str(res.archive_path), "manifest": str(res.manifest_path)}, indent=2))
         return
 
-    orch = KhwarizmiOrchestrator(config_path=args.config, use_stub=args.stub)
+    orch = KhwarizmiOrchestrator(
+        config_path=args.config,
+        use_stub=args.stub,
+        model_preset=args.model_preset,
+        profile=args.profile,
+    )
     try:
         if args.mode == "verify":
             sbx_check = orch.sandbox.run("def solve(x):\n    return x * 2\n", tests="assert solve(21) == 42\n")
@@ -191,10 +232,17 @@ def main() -> None:
                         "global_step": orch.state.global_step,
                         "sandbox_self_test_passed": sbx_check.passed,
                         "models": orch.ctx.runtime_info["models"],
+                        "active_primary_model": orch.bundle.primary.model_id,
                     },
                     indent=2,
                 )
             )
+        elif args.mode == "chat":
+            session = orch.create_chat_session(use_stub=args.stub)
+            if args.ui:
+                launch_gradio_chat(session)
+            else:
+                run_cli_chat(session)
         elif args.mode == "infer":
             if not args.prompt:
                 raise ValueError("--prompt is required in --mode infer")

@@ -84,6 +84,7 @@ class SnapshotPackager:
     CODE_ENTRIES = [
         "config",
         "models",
+        "chat",
         "verification",
         "training",
         "tracking",
@@ -91,6 +92,9 @@ class SnapshotPackager:
         "main.py",
         "colab_bootstrap.py",
         "colab_cells.py",
+        "config.colab.yaml",
+        "Khwarizmi_Colab.ipynb",
+        "COLAB_GUIDE.md",
         "requirements.txt",
         "pyproject.toml",
         "README.md",

@@ -1,12 +1,17 @@
-# Conservative defaults for a first Google Colab GPU run.
+# Conservative defaults for a Google Colab GPU run.
 # All unspecified settings come from the defaults in config/settings.py.
 project_name: "khwarizmi-agent-colab"
 
 models:
-  primary_model_id: "Qwen/Qwen2.5-Coder-7B-Instruct"
+  model_preset: "cyberneurova27b" # cyberneurova27b | coder27b | cyberstrike
+  primary_model_id: "cyberneurova/cyberneurova-Qwen3.8-27B-GGUF"
+  gguf_quant: "AUTO" # Q2_K on T4 (15GB), Q4_K_M on 24GB+
+  active_profile: "combined" # coding | cybersecurity | combined | general
+  auto_tune_from_gpu: true
+  n_gpu_layers: -1
   quantization: "4bit"
-  max_seq_length: 2048
-  max_new_tokens: 512
+  max_seq_length: 8192
+  max_new_tokens: 2048
 
 training:
   algorithm: "grpo"

@@ -1,4 +1,4 @@
-"""Configurable open-weights model loader with quantization, LoRA, and Drive resume support."""
+"""Configurable open-weights & GGUF model loader with quantization, LoRA, chat, and Drive resume."""
 
 from __future__ import annotations
 
@@ -8,13 +8,31 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from config.model_registry import (
+    get_best_profiles,
+    get_gpu_info,
+    is_gguf_model_id,
+    resolve_model_selection,
+    select_gguf_filename,
+)
 from config.settings import AgentConfig, WorkspacePaths
 
 logger = logging.getLogger(__name__)
 
 
+def _format_chat_prompt(messages: List[Dict[str, str]]) -> str:
+    """Format OpenAI-style chat messages into a clean plain-text prompt fallback."""
+    parts: List[str] = []
+    for msg in messages:
+        role = msg.get("role", "user").strip().upper()
+        content = msg.get("content", "").strip()
+        parts.append(f"[{role}]\n{content}")
+    parts.append("[ASSISTANT]\n")
+    return "\n\n".join(parts)
+
+
 class StubCausalModel:
-    """Deterministic lightweight model stub for CPU testing and dry-run verification."""
+    """Deterministic lightweight model stub for CPU testing, chat dry-runs, and CI."""
 
     def __init__(self, model_id: str, responder: Optional[Callable[[str], str]] = None) -> None:
         self.model_id = model_id
@@ -32,9 +50,23 @@ class StubCausalModel:
             "```\n"
         )
 
+    def chat(self, messages: List[Dict[str, str]], **kwargs: Any) -> str:
+        last_user = next(
+            (m.get("content", "") for m in reversed(messages) if m.get("role") == "user"),
+            "",
+        )
+        if self._responder is not None:
+            return self._responder(last_user)
+        return (
+            f"[Stub:{self.model_id}] Received: {last_user[:160]}\n\n"
+            "```python\n"
+            "def solve(x):\n"
+            "    return x\n"
+            "```\n"
+        )
+
     def score_text(self, prompt: str, candidate: str) -> float:
         digest = hashlib.sha256(f"{prompt}\n{candidate}".encode("utf-8")).hexdigest()
-        # Deterministic score in [0.55, 0.95]
         return 0.55 + (int(digest[:4], 16) / 65535.0) * 0.40
 
     def embed_text(self, text: str) -> List[float]:
@@ -53,7 +85,7 @@ class StubCausalModel:
 
 @dataclass
 class ModelRoleHandle:
-    """Wrapper holding a model, tokenizer, and metadata for one configured role."""
+    """Wrapper holding a model (HF, GGUF, or Stub), tokenizer, and metadata for one role."""
 
     role: str
     model_id: str
@@ -61,9 +93,11 @@ class ModelRoleHandle:
     tokenizer: Any = None
     is_peft: bool = False
     is_stub: bool = False
+    is_gguf: bool = False
     quantization: str = "none"
     device: str = "cpu"
     adapter_path: Optional[Path] = None
+    gguf_file: Optional[Path] = None
 
     def generate(
         self,
@@ -72,7 +106,7 @@ class ModelRoleHandle:
         temperature: float = 0.2,
         top_p: float = 0.95,
     ) -> str:
-        """Generate text from either a Hugging Face causal LM or a stub model."""
+        """Generate text from a stub, GGUF llama.cpp model, or Hugging Face causal LM."""
         if self.is_stub or isinstance(self.model, StubCausalModel):
             return self.model.generate(
                 prompt,
@@ -80,6 +114,16 @@ class ModelRoleHandle:
                 temperature=temperature,
                 top_p=top_p,
             )
+
+        if self.is_gguf:
+            resp = self.model.create_completion(
+                prompt=prompt,
+                max_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+            )
+            choices = resp.get("choices", [])
+            return choices[0].get("text", "") if choices else ""
 
         import torch  # type: ignore
 
@@ -104,10 +148,68 @@ class ModelRoleHandle:
         generated_ids = output_ids[0][prompt_len:]
         return self.tokenizer.decode(generated_ids, skip_special_tokens=True)
 
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        max_new_tokens: int = 1024,
+        temperature: float = 0.2,
+        top_p: float = 0.95,
+    ) -> str:
+        """Run multi-turn chat completion using the active backend."""
+        if self.is_stub or isinstance(self.model, StubCausalModel):
+            return self.model.chat(
+                messages,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+            )
+
+        if self.is_gguf:
+            resp = self.model.create_chat_completion(
+                messages=messages,
+                max_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+            )
+            choices = resp.get("choices", [])
+            if choices:
+                return choices[0].get("message", {}).get("content", "") or ""
+            return ""
+
+        if self.tokenizer is not None and hasattr(self.tokenizer, "apply_chat_template"):
+            try:
+                prompt = self.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            except Exception:
+                prompt = _format_chat_prompt(messages)
+        else:
+            prompt = _format_chat_prompt(messages)
+
+        return self.generate(
+            prompt,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+
     def embed(self, text: str) -> Optional[List[float]]:
         """Compute a pooled normalized embedding vector if supported by the model."""
         if self.is_stub or isinstance(self.model, StubCausalModel):
             return self.model.embed_text(text)
+
+        if self.is_gguf:
+            if hasattr(self.model, "embed"):
+                try:
+                    vec = self.model.embed(text)
+                    if isinstance(vec, list) and vec and isinstance(vec[0], list):
+                        vec = vec[0]
+                    return [float(x) for x in vec] if vec else None
+                except Exception:
+                    return None
+            return None
 
         if self.tokenizer is None:
             return None
@@ -139,7 +241,7 @@ class LoadedModelBundle:
 
 
 class ModelLoader:
-    """Loads configured primary, validator, and RL critic models with resume support."""
+    """Loads configured primary, validator, and RL critic models (GGUF, HF Transformers, or Stub)."""
 
     def __init__(self, config: AgentConfig, paths: WorkspacePaths) -> None:
         self.config = config
@@ -188,6 +290,92 @@ class ModelLoader:
                 "4bit",
             )
         return BitsAndBytesConfig(load_in_8bit=True), "8bit"
+
+    @staticmethod
+    def _estimate_gguf_gpu_layers(configured_layers: int, gpu_info: Dict[str, Any], model_id: str) -> int:
+        if not gpu_info.get("ok"):
+            return 0
+        if configured_layers >= 0:
+            return configured_layers
+        vram_gb = float(gpu_info.get("vram_gb", 0.0))
+        if vram_gb >= 22.0:
+            return -1  # Offload all layers on 24GB+ GPUs (L4 / A100 / 3090)
+        # On 15-16GB T4, offload partial layers and allow automatic CPU RAM offload for 27B/35B MoE
+        if "35b" in model_id.lower() or "cyberstrike" in model_id.lower():
+            return 22
+        return 30
+
+    def _load_gguf_role(
+        self,
+        role: str,
+        model_id: str,
+        quant_override: Optional[str] = None,
+        filename_override: Optional[str] = None,
+    ) -> ModelRoleHandle:
+        from huggingface_hub import HfApi, hf_hub_download  # type: ignore
+        from llama_cpp import Llama  # type: ignore
+
+        gpu_info = get_gpu_info()
+        vram_gb = float(gpu_info.get("vram_gb", 15.0)) if gpu_info.get("ok") else 0.0
+        selection = resolve_model_selection(
+            model_id,
+            quant_override=quant_override or self.config.models.gguf_quant,
+            vram_gb=vram_gb or 15.0,
+        )
+        repo_id = selection["repo"]
+        target_quant = selection["quant"]
+
+        local_path = Path(model_id)
+        if local_path.exists() and local_path.is_file():
+            gguf_path = local_path
+        else:
+            api = HfApi()
+            repo_files = api.list_repo_files(repo_id=repo_id)
+            chosen_file = filename_override or self.config.models.gguf_filename
+            if not chosen_file:
+                chosen_file = select_gguf_filename(repo_files, target_quant)
+            if not chosen_file:
+                raise FileNotFoundError(f"No .gguf files found in Hugging Face repo '{repo_id}'.")
+
+            downloaded = hf_hub_download(
+                repo_id=repo_id,
+                filename=chosen_file,
+                cache_dir=str(self.paths.hf_cache),
+            )
+            gguf_path = Path(downloaded)
+
+        profiles = get_best_profiles(vram_gb if gpu_info.get("ok") else 15.0)
+        profile_cfg = profiles.get(self.config.models.active_profile, profiles["combined"])
+        n_ctx = (
+            int(profile_cfg["ctx_size"])
+            if self.config.models.auto_tune_from_gpu
+            else int(self.config.models.max_seq_length)
+        )
+        n_gpu_layers = self._estimate_gguf_gpu_layers(
+            self.config.models.n_gpu_layers,
+            gpu_info,
+            repo_id,
+        )
+
+        llm = Llama(
+            model_path=str(gguf_path),
+            n_ctx=n_ctx,
+            n_gpu_layers=n_gpu_layers,
+            verbose=False,
+        )
+        device = f"cuda (n_gpu_layers={n_gpu_layers})" if n_gpu_layers != 0 else "cpu"
+        return ModelRoleHandle(
+            role=role,
+            model_id=repo_id,
+            model=llm,
+            tokenizer=None,
+            is_peft=False,
+            is_stub=False,
+            is_gguf=True,
+            quantization=target_quant,
+            device=device,
+            gguf_file=gguf_path,
+        )
 
     def _load_hf_causal_role(
         self,
@@ -261,9 +449,26 @@ class ModelLoader:
             tokenizer=tokenizer,
             is_peft=is_peft,
             is_stub=False,
+            is_gguf=False,
             quantization=effective_quant,
             device=device,
             adapter_path=loaded_adapter_path,
+        )
+
+    def _load_role(
+        self,
+        role: str,
+        model_id: str,
+        apply_lora: bool = False,
+        resume_adapter_path: Optional[Path] = None,
+    ) -> ModelRoleHandle:
+        if is_gguf_model_id(model_id):
+            return self._load_gguf_role(role=role, model_id=model_id)
+        return self._load_hf_causal_role(
+            role=role,
+            model_id=model_id,
+            apply_lora=apply_lora,
+            resume_adapter_path=resume_adapter_path,
         )
 
     def load_all(
@@ -311,7 +516,7 @@ class ModelLoader:
         default_adapter = self.paths.weights_and_adapters / "primary_adapter"
         effective_adapter = resume_adapter_path or (default_adapter if default_adapter.exists() else None)
 
-        primary = self._load_hf_causal_role(
+        primary = self._load_role(
             role="primary",
             model_id=self.config.models.primary_model_id,
             apply_lora=True,
@@ -320,7 +525,7 @@ class ModelLoader:
 
         validator = None
         if self.config.models.validator_model_id:
-            validator = self._load_hf_causal_role(
+            validator = self._load_role(
                 role="validator",
                 model_id=self.config.models.validator_model_id,
                 apply_lora=False,
@@ -328,7 +533,7 @@ class ModelLoader:
 
         rl_critic = None
         if self.config.models.rl_critic_model_id:
-            rl_critic = self._load_hf_causal_role(
+            rl_critic = self._load_role(
                 role="rl_critic",
                 model_id=self.config.models.rl_critic_model_id,
                 apply_lora=False,
@@ -339,8 +544,9 @@ class ModelLoader:
             validator=validator,
             rl_critic=rl_critic,
             metadata={
-                "mode": "transformers",
+                "mode": "gguf" if primary.is_gguf else "transformers",
                 "hf_cache": str(self.paths.hf_cache),
                 "resumed_adapter": str(effective_adapter) if effective_adapter else None,
+                "gguf_file": str(primary.gguf_file) if primary.gguf_file else None,
             },
         )

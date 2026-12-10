@@ -36,21 +36,29 @@ On startup, `colab_bootstrap.py` mounts `/content/drive` (or falls back to `./.k
 └── snapshots/              # Portable version-tagged archives (.tar.gz / .zip) + .manifest.json
 ```
 
-## Model Configuration (Zero Code Changes)
+## Model Configuration & Selectable Presets (Zero Code Changes)
 
-Swap models per project in [`config.yaml`](config.yaml) or via environment variables:
+Swap models per project in [`config.yaml`](config.yaml), via environment variables, or directly in the Colab dropdown / Chat UI:
+
+| Preset Key | Repository | Quant | Notes |
+|---|---|---|---|
+| `cyberneurova27b` *(default)* | `cyberneurova/cyberneurova-Qwen3.8-27B-GGUF` | `AUTO` | `Q2_K` on T4 (15GB), `Q4_K_M` on 24GB+ |
+| `coder27b` | `huihui-ai/Huihui-Qwen3.8-27B-Coder390-EfficientThink-abliterated-GGUF` | `IQ3_S3` | ~12GB coding & reasoning |
+| `cyberstrike` | `huihui-ai/Huihui-CyberStrike-OffSec-35B-abliterated-GGUF` | `Q4_K_M` | Auto RAM offload on T4 |
 
 | Config Field | Environment Override | Role |
 |---|---|---|
-| `models.primary_model_id` | `KHWARIZMI_PRIMARY_MODEL_ID` | Base or fine-tuned open-weights model for unconstrained code synthesis |
+| `models.model_preset` | `KHWARIZMI_MODEL_PRESET` | Select preset (`cyberneurova27b`, `coder27b`, `cyberstrike`) |
+| `models.primary_model_id` | `KHWARIZMI_PRIMARY_MODEL_ID` | Hugging Face repo or GGUF model ID |
+| `models.active_profile` | `KHWARIZMI_ACTIVE_PROFILE` | `coding`, `cybersecurity`, `combined`, or `general` |
 | `models.validator_model_id` | `KHWARIZMI_VALIDATOR_MODEL_ID` | Optional secondary / embedding semantic & structural validator |
 | `models.rl_critic_model_id` | `KHWARIZMI_RL_CRITIC_MODEL_ID` | Optional AI-feedback reward critic model |
 
 ## Setup & Usage
 
-For a ready-to-run Colab notebook and beginner setup, start with [`COLAB_GUIDE.md`](COLAB_GUIDE.md) and [`Khwarizmi_Colab.ipynb`](Khwarizmi_Colab.ipynb).
+For a ready-to-run Colab notebook with interactive AI Chat UI and beginner step-by-step instructions, start with [`COLAB_GUIDE.md`](COLAB_GUIDE.md) and [`Khwarizmi_Colab.ipynb`](Khwarizmi_Colab.ipynb).
 
-### 1. Local Setup & Verification
+### 1. Local Setup, Chat & Verification
 
 ```bash
 python3 -m venv .venv
@@ -59,6 +67,10 @@ pip install -r requirements.txt
 
 # Verify workspace, checkpoint discovery, and sandbox isolation
 python3 main.py --mode verify --stub
+
+# Interactive terminal AI chat (use --ui for Gradio web chat, omit --stub for real model)
+python3 main.py --mode chat --stub
+python3 main.py --mode chat --ui --stub
 
 # Run closed-loop continual training dry-run
 python3 main.py --mode train --stub
