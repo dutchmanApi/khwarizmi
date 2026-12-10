@@ -17,12 +17,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
-def _run_pip_with_progress(args: List[str], label: str, verbose: bool = True) -> None:
+def _run_pip_with_progress(
+    args: List[str],
+    label: str,
+    verbose: bool = True,
+    extra_env: Optional[Dict[str, str]] = None,
+) -> None:
     """Run a pip command while streaming live progress lines to stdout."""
     cmd = [sys.executable, "-m", "pip", *args]
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+
     if not verbose:
         cmd.insert(3, "-q")
-        subprocess.check_call(cmd)
+        subprocess.check_call(cmd, env=env)
         return
 
     print(f"-> Running: {' '.join(cmd)}", flush=True)
@@ -33,6 +42,7 @@ def _run_pip_with_progress(args: List[str], label: str, verbose: bool = True) ->
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
+        env=env,
     )
     assert proc.stdout is not None
     for line in proc.stdout:
@@ -47,12 +57,15 @@ def _run_pip_with_progress(args: List[str], label: str, verbose: bool = True) ->
 
 
 def _install_llama_cpp(driver_cuda: tuple[int, ...], verbose: bool = True) -> None:
-    """Install llama-cpp-python using a CUDA-matched prebuilt wheel when possible."""
+    """Install llama-cpp-python using a CUDA-matched wheel or CUDA source build."""
     try:
-        import llama_cpp  # type: ignore  # noqa: F401
+        import llama_cpp  # type: ignore
 
-        print("   llama-cpp-python is already installed; skipping.", flush=True)
-        return
+        supports_gpu = bool(getattr(llama_cpp, "llama_supports_gpu_offload", lambda: True)())
+        if supports_gpu:
+            print("   llama-cpp-python (CUDA-enabled) is already installed; skipping.", flush=True)
+            return
+        print("   Existing llama-cpp-python lacks CUDA offload; rebuilding with GGML_CUDA=on...", flush=True)
     except ImportError:
         pass
 
@@ -61,28 +74,39 @@ def _install_llama_cpp(driver_cuda: tuple[int, ...], verbose: bool = True) -> No
         cu_tag = "cu124"
     elif major_minor >= (12, 2):
         cu_tag = "cu122"
-    elif major_minor >= (12, 1):
-        cu_tag = "cu121"
     else:
         cu_tag = "cu121"
 
     wheel_index = f"https://abetlen.github.io/llama-cpp-python/whl/{cu_tag}"
+    cuda_env = {"CMAKE_ARGS": "-DGGML_CUDA=on", "FORCE_CMAKE": "1"}
     print(
-        f"   Detected CUDA {major_minor[0]}.{major_minor[1]} -> trying prebuilt {cu_tag} wheel...",
+        f"   Detected CUDA {major_minor[0]}.{major_minor[1]} -> installing with {cu_tag} / GGML_CUDA=on...",
         flush=True,
     )
     try:
         _run_pip_with_progress(
-            ["install", "--progress-bar", "on", "llama-cpp-python", "--extra-index-url", wheel_index],
+            [
+                "install",
+                "--upgrade",
+                "--force-reinstall",
+                "--no-cache-dir",
+                "--progress-bar",
+                "on",
+                "llama-cpp-python",
+                "--extra-index-url",
+                wheel_index,
+            ],
             label=f"llama-cpp-python ({cu_tag})",
             verbose=verbose,
+            extra_env=cuda_env,
         )
     except subprocess.CalledProcessError:
-        print("   Prebuilt CUDA wheel unavailable; falling back to standard pip install...", flush=True)
+        print("   Wheel index failed; falling back to CUDA source install...", flush=True)
         _run_pip_with_progress(
-            ["install", "--progress-bar", "on", "llama-cpp-python"],
-            label="llama-cpp-python (fallback)",
+            ["install", "--upgrade", "--no-cache-dir", "--progress-bar", "on", "llama-cpp-python"],
+            label="llama-cpp-python (CUDA fallback)",
             verbose=verbose,
+            extra_env=cuda_env,
         )
 
 

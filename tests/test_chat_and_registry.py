@@ -45,6 +45,7 @@ class TestChatAndModelRegistry(unittest.TestCase):
 
         files = [
             "README.md",
+            "mmproj-model-f16.gguf",
             "model-Q2_K.gguf",
             "model-IQ3_S3.gguf",
             "model-Q4_K_M.gguf",
@@ -52,6 +53,7 @@ class TestChatAndModelRegistry(unittest.TestCase):
         self.assertEqual(select_gguf_filename(files, "Q2_K"), "model-Q2_K.gguf")
         self.assertEqual(select_gguf_filename(files, "IQ3_S3"), "model-IQ3_S3.gguf")
         self.assertEqual(select_gguf_filename(files, "Q4_K_M"), "model-Q4_K_M.gguf")
+        self.assertEqual(select_gguf_filename(["mmproj-f16.gguf", "model-Q4_K_M.gguf"], "f16"), "model-Q4_K_M.gguf")
 
     def test_gpu_info_and_best_profiles(self) -> None:
         gpu = get_gpu_info()
@@ -220,6 +222,20 @@ class TestChatAndModelRegistry(unittest.TestCase):
             chosen = _find_free_port(preferred_port=busy_port, max_tries=20)
             self.assertNotEqual(chosen, busy_port)
             self.assertGreater(chosen, busy_port)
+
+    def test_stage_gguf_resolves_symlink_path(self) -> None:
+        from models.loader import ModelLoader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            blob = tmp_path / "blob_sha"
+            blob.write_bytes(b"gguf-data")
+            link = tmp_path / "model.gguf"
+            link.symlink_to(blob)
+
+            resolved, use_mmap = ModelLoader._stage_gguf_for_local_load(link, "model.gguf")
+            self.assertEqual(resolved, blob.resolve())
+            self.assertTrue(use_mmap)
 
 
 if __name__ == "__main__":

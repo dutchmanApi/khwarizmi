@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -191,7 +193,11 @@ def is_gguf_model_id(model_id: str) -> bool:
 
 def select_gguf_filename(repo_files: List[str], preferred_quant: str) -> Optional[str]:
     """Select the best matching .gguf file from a Hugging Face repository file list."""
-    gguf_files = [f for f in repo_files if f.lower().endswith(".gguf")]
+    gguf_files = [
+        f
+        for f in repo_files
+        if f.lower().endswith(".gguf") and "mmproj" not in Path(f).name.lower()
+    ]
     if not gguf_files:
         return None
 

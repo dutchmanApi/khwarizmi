@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -305,6 +307,43 @@ class ModelLoader:
             return 22
         return 30
 
+    @staticmethod
+    def _stage_gguf_for_local_load(gguf_path: Path, display_name: str) -> tuple[Path, bool]:
+        """Resolve HF symlinks and stage Drive-hosted GGUFs onto local SSD to avoid FUSE mmap errors."""
+        resolved = Path(os.path.realpath(str(gguf_path)))
+        if not resolved.exists():
+            raise FileNotFoundError(f"GGUF file does not exist: {resolved}")
+
+        is_drive_fuse = str(resolved).startswith("/content/drive") or str(gguf_path).startswith("/content/drive")
+        if not is_drive_fuse:
+            return resolved, True
+
+        local_dir = Path("/tmp/khwarizmi_gguf")
+        local_dir.mkdir(parents=True, exist_ok=True)
+        local_path = local_dir / display_name
+        src_size = resolved.stat().st_size
+
+        if local_path.exists() and local_path.stat().st_size == src_size:
+            print(f"Using locally staged GGUF: {local_path}", flush=True)
+            return local_path, True
+
+        free_bytes = shutil.disk_usage(local_dir).free
+        if free_bytes > src_size + (2 * 1024**3):
+            print(
+                f"Staging {display_name} ({src_size / (1024**3):.2f} GB) from Google Drive to local SSD...",
+                flush=True,
+            )
+            tmp_copy = local_path.with_suffix(".tmp")
+            shutil.copyfile(resolved, tmp_copy)
+            tmp_copy.replace(local_path)
+            return local_path, True
+
+        print(
+            "Insufficient local SSD space to stage GGUF; loading directly from Drive with use_mmap=False.",
+            flush=True,
+        )
+        return resolved, False
+
     def _load_gguf_role(
         self,
         role: str,
@@ -312,6 +351,7 @@ class ModelLoader:
         quant_override: Optional[str] = None,
         filename_override: Optional[str] = None,
     ) -> ModelRoleHandle:
+        import llama_cpp  # type: ignore
         from huggingface_hub import HfApi, hf_hub_download  # type: ignore
         from llama_cpp import Llama  # type: ignore
 
@@ -344,6 +384,8 @@ class ModelLoader:
             )
             gguf_path = Path(downloaded)
 
+        load_path, use_mmap = self._stage_gguf_for_local_load(gguf_path, gguf_path.name)
+
         profiles = get_best_profiles(vram_gb if gpu_info.get("ok") else 15.0)
         profile_cfg = profiles.get(self.config.models.active_profile, profiles["combined"])
         n_ctx = (
@@ -357,42 +399,52 @@ class ModelLoader:
             repo_id,
         )
 
+        supports_gpu_offload = True
+        if hasattr(llama_cpp, "llama_supports_gpu_offload"):
+            try:
+                supports_gpu_offload = bool(llama_cpp.llama_supports_gpu_offload())
+            except Exception:
+                supports_gpu_offload = True
+        if n_gpu_layers != 0 and not supports_gpu_offload:
+            print(
+                "Warning: Installed llama-cpp-python lacks CUDA offload support; falling back to n_gpu_layers=0 (CPU).",
+                flush=True,
+            )
+            n_gpu_layers = 0
+
         print(
-            f"Loading GGUF model {gguf_path.name} (n_ctx={n_ctx}, n_gpu_layers={n_gpu_layers})...",
+            f"Loading GGUF model {load_path.name} (n_ctx={n_ctx}, n_gpu_layers={n_gpu_layers}, use_mmap={use_mmap})...",
             flush=True,
         )
-        try:
-            llm = Llama(
-                model_path=str(gguf_path),
-                n_ctx=n_ctx,
-                n_gpu_layers=n_gpu_layers,
-                verbose=False,
-            )
-        except Exception as first_err:
-            logger.warning(
-                "GGUF load failed at n_gpu_layers=%s, n_ctx=%s (%s); retrying with CPU/RAM offload.",
-                n_gpu_layers,
-                n_ctx,
-                first_err,
-            )
-            fallback_layers = 16 if n_gpu_layers != 0 else 0
-            fallback_ctx = min(n_ctx, 4096)
+        attempts = [
+            (n_ctx, n_gpu_layers, use_mmap, False),
+            (min(n_ctx, 4096), 16 if n_gpu_layers != 0 else 0, False, False),
+            (min(n_ctx, 4096), 0, False, True),
+        ]
+        llm = None
+        last_err: Optional[Exception] = None
+        for idx, (ctx_try, layers_try, mmap_try, verbose_try) in enumerate(attempts):
             try:
                 llm = Llama(
-                    model_path=str(gguf_path),
-                    n_ctx=fallback_ctx,
-                    n_gpu_layers=fallback_layers,
-                    verbose=False,
+                    model_path=str(load_path),
+                    n_ctx=ctx_try,
+                    n_gpu_layers=layers_try,
+                    use_mmap=mmap_try,
+                    verbose=verbose_try,
                 )
-                n_gpu_layers = fallback_layers
-            except Exception:
-                llm = Llama(
-                    model_path=str(gguf_path),
-                    n_ctx=fallback_ctx,
-                    n_gpu_layers=0,
-                    verbose=False,
-                )
-                n_gpu_layers = 0
+                n_gpu_layers = layers_try
+                break
+            except Exception as err:
+                last_err = err
+                if idx + 1 < len(attempts):
+                    next_ctx, next_layers, next_mmap, _ = attempts[idx + 1]
+                    print(
+                        f"GGUF load attempt {idx + 1} failed ({err}); retrying with n_ctx={next_ctx}, n_gpu_layers={next_layers}, use_mmap={next_mmap}...",
+                        flush=True,
+                    )
+
+        if llm is None and last_err is not None:
+            raise last_err
         device = f"cuda (n_gpu_layers={n_gpu_layers})" if n_gpu_layers != 0 else "cpu"
         return ModelRoleHandle(
             role=role,
