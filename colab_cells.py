@@ -178,10 +178,6 @@ def cell_select_model_and_profile(
         raise ValueError(f"Unknown profile '{profile}'. Valid: {list(profiles.keys())}")
 
     resolved = resolve_model_selection(model_preset, vram_gb=vram)
-    os.environ["KHWARIZMI_MODEL_PRESET"] = resolved["preset_key"]
-    os.environ["KHWARIZMI_PRIMARY_MODEL_ID"] = resolved["repo"]
-    os.environ["KHWARIZMI_GGUF_QUANT"] = resolved["quant"]
-    os.environ["KHWARIZMI_ACTIVE_PROFILE"] = profile
 
     cfg = load_config(config_path)
     prof_cfg = profiles[profile]

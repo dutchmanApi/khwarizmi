@@ -11,6 +11,9 @@ class TestConfigAndBootstrap(unittest.TestCase):
     def test_load_default_config_and_env_overrides(self) -> None:
         old_env = os.environ.copy()
         try:
+            for k in list(os.environ.keys()):
+                if k.startswith("KHWARIZMI_"):
+                    os.environ.pop(k, None)
             os.environ["KHWARIZMI_PRIMARY_MODEL_ID"] = "custom/coder-32b"
             os.environ["KHWARIZMI_VALIDATOR_MODEL_ID"] = "custom/validator-1.5b"
             os.environ["KHWARIZMI_RL_CRITIC_MODEL_ID"] = "custom/critic-3b"

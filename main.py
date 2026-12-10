@@ -68,10 +68,16 @@ class KhwarizmiOrchestrator:
         config_path: str | Path = "config.yaml",
         use_stub: bool = False,
         mount_drive: bool = True,
+        prefer_drive: Optional[bool] = None,
         model_preset: Optional[str] = None,
         profile: Optional[str] = None,
     ) -> None:
-        self.ctx = bootstrap_workspace(config_path=config_path, mount_drive=mount_drive)
+        effective_prefer_drive = mount_drive if prefer_drive is None else prefer_drive
+        self.ctx = bootstrap_workspace(
+            config_path=config_path,
+            mount_drive=mount_drive,
+            prefer_drive=effective_prefer_drive,
+        )
         self.config = self.ctx.config
         self.paths = self.ctx.paths
 

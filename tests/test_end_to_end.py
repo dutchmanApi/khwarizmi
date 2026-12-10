@@ -11,6 +11,7 @@ class TestEndToEndResume(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             cfg = load_config("config.yaml")
+            cfg.drive.mount_point = str(tmp_path / "no_drive")
             cfg.drive.local_fallback_root = str(tmp_path)
             cfg.training.checkpoint_every_steps = 1
             cfg.training.max_refinement_steps = 1

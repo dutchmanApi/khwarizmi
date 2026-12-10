@@ -71,6 +71,9 @@ class TestChatAndModelRegistry(unittest.TestCase):
     def test_env_preset_override_updates_primary_model(self) -> None:
         old_env = os.environ.copy()
         try:
+            for k in list(os.environ.keys()):
+                if k.startswith("KHWARIZMI_"):
+                    os.environ.pop(k, None)
             os.environ["KHWARIZMI_MODEL_PRESET"] = "cyberstrike"
             cfg = load_config("config.yaml")
             self.assertEqual(
@@ -86,10 +89,15 @@ class TestChatAndModelRegistry(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.yaml"
             cfg_path.write_text(
-                f"drive:\n  local_fallback_root: {tmp}\ntracking:\n  wandb_mode: disabled\n",
+                f"drive:\n  mount_point: {tmp}/no_drive\n  local_fallback_root: {tmp}\ntracking:\n  wandb_mode: disabled\n",
                 encoding="utf-8",
             )
-            orch = KhwarizmiOrchestrator(config_path=cfg_path, use_stub=True, mount_drive=False)
+            orch = KhwarizmiOrchestrator(
+                config_path=cfg_path,
+                use_stub=True,
+                mount_drive=False,
+                prefer_drive=False,
+            )
             try:
                 session = orch.create_chat_session(use_stub=True)
                 self.assertEqual(session.primary_model.model_id, DEFAULT_MODEL_REPO)
@@ -118,6 +126,7 @@ class TestChatAndModelRegistry(unittest.TestCase):
                 orch.close()
 
     def test_cell_1_install_dependencies_shows_progress(self) -> None:
+        import builtins
         import colab_cells
 
         class _FakeProc:
@@ -127,8 +136,18 @@ class TestChatAndModelRegistry(unittest.TestCase):
             def wait(self) -> int:
                 return 0
 
+        real_import = builtins.__import__
+
+        def _fake_import(name, *args, **kwargs):
+            if name == "llama_cpp":
+                raise ImportError("mocked missing llama_cpp")
+            return real_import(name, *args, **kwargs)
+
         buf = io.StringIO()
-        with patch.object(colab_cells.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd, **kw)):
+        with (
+            patch.object(colab_cells.subprocess, "Popen", side_effect=lambda cmd, **kw: _FakeProc(cmd, **kw)),
+            patch.object(builtins, "__import__", side_effect=_fake_import),
+        ):
             with redirect_stdout(buf):
                 colab_cells.cell_1_install_dependencies("requirements.txt", install_llama_cpp=True)
 
