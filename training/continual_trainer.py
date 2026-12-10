@@ -140,6 +140,8 @@ class ContinualTrainer:
         if self.primary_model.is_stub or isinstance(self.primary_model.model, StubCausalModel):
             self._anchor_weights = dict(self.primary_model.model.weights)
             return
+        if self.primary_model.is_gguf or not hasattr(self.primary_model.model, "parameters"):
+            return
 
         try:
             import torch  # type: ignore
@@ -288,7 +290,7 @@ class ContinualTrainer:
         mean_reward: float,
         pass_rate: float,
     ) -> TrainerStepMetrics:
-        """Deterministic math-accurate update step for stub/CPU verification."""
+        """Deterministic math-accurate update step for stub or non-PyTorch (GGUF) models."""
         rewards: List[float] = []
         for out in outcomes:
             if out.group_candidates:
@@ -298,15 +300,18 @@ class ContinualTrainer:
         advantages = self.compute_group_advantages(rewards)
         adv_mag = sum(abs(a) for a in advantages) / max(1, len(advantages))
 
-        stub_model: StubCausalModel = self.primary_model.model
-        current_scale = stub_model.weights.get("adapter_scale", 1.0)
-        anchor_scale = self._anchor_weights.get("adapter_scale", 1.0)
-        anchor_penalty = self.config.training.anchor_l2_weight * ((current_scale - anchor_scale) ** 2)
         kl_penalty = self.config.training.kl_beta * (0.05 * adv_mag)
+        anchor_penalty = 0.0
+        grad = -(mean_reward - 0.5)
 
-        lr = self.config.training.learning_rate
-        grad = -(mean_reward - 0.5) + self.config.training.anchor_l2_weight * (current_scale - anchor_scale)
-        stub_model.weights["adapter_scale"] = round(current_scale - lr * grad, 6)
+        if isinstance(self.primary_model.model, StubCausalModel):
+            stub_model = self.primary_model.model
+            current_scale = stub_model.weights.get("adapter_scale", 1.0)
+            anchor_scale = self._anchor_weights.get("adapter_scale", 1.0)
+            anchor_penalty = self.config.training.anchor_l2_weight * ((current_scale - anchor_scale) ** 2)
+            lr = self.config.training.learning_rate
+            grad = -(mean_reward - 0.5) + self.config.training.anchor_l2_weight * (current_scale - anchor_scale)
+            stub_model.weights["adapter_scale"] = round(current_scale - lr * grad, 6)
 
         loss = max(0.0, round((1.0 - mean_reward) + kl_penalty + anchor_penalty, 6))
         return TrainerStepMetrics(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import uuid
 from datetime import datetime, timezone
@@ -325,6 +326,9 @@ def launch_gradio_chat(
     from colab_bootstrap import is_colab_runtime
 
     use_share = is_colab_runtime() if share is None else share
+    chatbot_params = inspect.signature(gr.Chatbot.__init__).parameters
+    gradio_major = int(str(getattr(gr, "__version__", "4.0")).split(".")[0] or 4)
+    supports_messages_dict = ("type" in chatbot_params) or (gradio_major >= 6)
 
     model_choices: List[Tuple[str, str]] = [
         (f"{v['label']} ({k})", k) for k, v in MODEL_PRESETS.items()
@@ -357,12 +361,12 @@ def launch_gradio_chat(
 
     def _on_send(
         message: str,
-        chat_history: List[Dict[str, str]],
+        chat_history: List[Any],
         temp: float,
         max_tok: int,
         tools_on: bool,
         auto_verify: bool,
-    ) -> Tuple[str, List[Dict[str, str]], str]:
+    ) -> Tuple[str, List[Any], str]:
         if not message.strip():
             return "", chat_history, ""
         session.temperature = float(temp)
@@ -370,10 +374,14 @@ def launch_gradio_chat(
         session.enable_tools = bool(tools_on)
 
         out = session.send_message(message, auto_verify_code=auto_verify)
-        chat_history = list(chat_history) + [
-            {"role": "user", "content": message},
-            {"role": "assistant", "content": out["reply"]},
-        ]
+        if supports_messages_dict:
+            chat_history = list(chat_history) + [
+                {"role": "user", "content": message},
+                {"role": "assistant", "content": out["reply"]},
+            ]
+        else:
+            chat_history = list(chat_history) + [[message, out["reply"]]]
+
         verif_text = (
             json.dumps(out["verification"], indent=2)
             if out["verification"] is not None
@@ -386,7 +394,7 @@ def launch_gradio_chat(
             return "No generated Python code block available to verify."
         return json.dumps(session.verify_code(session.last_generated_code), indent=2)
 
-    def _on_clear() -> Tuple[List[Dict[str, str]], str]:
+    def _on_clear() -> Tuple[List[Any], str]:
         session.clear()
         return [], ""
 
@@ -416,7 +424,10 @@ def launch_gradio_chat(
             tools_chk = gr.Checkbox(value=session.enable_tools, label="Enable Sandbox Tools")
             auto_verify_chk = gr.Checkbox(value=True, label="Auto-verify Python blocks")
 
-        chatbot = gr.Chatbot(label="Conversation", height=440)
+        chatbot_kwargs: Dict[str, Any] = {"label": "Conversation", "height": 440}
+        if "type" in chatbot_params:
+            chatbot_kwargs["type"] = "messages"
+        chatbot = gr.Chatbot(**chatbot_kwargs)
         msg_box = gr.Textbox(
             placeholder="Ask a coding, cybersecurity, or general question...",
             label="Message",
@@ -448,10 +459,13 @@ def launch_gradio_chat(
         verify_btn.click(_on_verify_last, outputs=[verif_out])
         clear_btn.click(_on_clear, outputs=[chatbot, verif_out])
 
-    demo.launch(
-        share=use_share,
-        server_port=server_port,
-        inline=is_colab_runtime(),
-        prevent_thread_lock=prevent_thread_lock,
-    )
+    launch_params = inspect.signature(demo.launch).parameters
+    launch_kwargs: Dict[str, Any] = {
+        "share": use_share,
+        "server_port": server_port,
+        "prevent_thread_lock": prevent_thread_lock,
+    }
+    if "inline" in launch_params:
+        launch_kwargs["inline"] = is_colab_runtime()
+    demo.launch(**launch_kwargs)
     return demo

@@ -357,12 +357,42 @@ class ModelLoader:
             repo_id,
         )
 
-        llm = Llama(
-            model_path=str(gguf_path),
-            n_ctx=n_ctx,
-            n_gpu_layers=n_gpu_layers,
-            verbose=False,
+        print(
+            f"Loading GGUF model {gguf_path.name} (n_ctx={n_ctx}, n_gpu_layers={n_gpu_layers})...",
+            flush=True,
         )
+        try:
+            llm = Llama(
+                model_path=str(gguf_path),
+                n_ctx=n_ctx,
+                n_gpu_layers=n_gpu_layers,
+                verbose=False,
+            )
+        except Exception as first_err:
+            logger.warning(
+                "GGUF load failed at n_gpu_layers=%s, n_ctx=%s (%s); retrying with CPU/RAM offload.",
+                n_gpu_layers,
+                n_ctx,
+                first_err,
+            )
+            fallback_layers = 16 if n_gpu_layers != 0 else 0
+            fallback_ctx = min(n_ctx, 4096)
+            try:
+                llm = Llama(
+                    model_path=str(gguf_path),
+                    n_ctx=fallback_ctx,
+                    n_gpu_layers=fallback_layers,
+                    verbose=False,
+                )
+                n_gpu_layers = fallback_layers
+            except Exception:
+                llm = Llama(
+                    model_path=str(gguf_path),
+                    n_ctx=fallback_ctx,
+                    n_gpu_layers=0,
+                    verbose=False,
+                )
+                n_gpu_layers = 0
         device = f"cuda (n_gpu_layers={n_gpu_layers})" if n_gpu_layers != 0 else "cpu"
         return ModelRoleHandle(
             role=role,

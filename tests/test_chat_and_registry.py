@@ -158,6 +158,58 @@ class TestChatAndModelRegistry(unittest.TestCase):
         self.assertIn("Successfully installed mock", out)
         self.assertIn("Setup & dependency installation finished", out)
 
+    def test_gguf_llama_like_object_works_with_trainer_and_chat(self) -> None:
+        from chat.session import ChatSession
+        from models.loader import ModelRoleHandle
+        from tracking.logger import TelemetryLogger
+        from training.checkpoint_manager import CheckpointManager
+        from training.continual_trainer import ContinualTrainer
+        from training.feedback_loop import RefinementOutcome
+
+        class _FakeLlama:
+            def create_chat_completion(self, messages, **kwargs):
+                return {"choices": [{"message": {"content": "```python\ndef solve(x):\n    return x\n```"}}]}
+
+            def create_completion(self, prompt, **kwargs):
+                return {"choices": [{"text": "def solve(x):\n    return x\n"}]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                f"drive:\n  mount_point: {tmp}/no_drive\n  local_fallback_root: {tmp}\ntracking:\n  wandb_mode: disabled\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            paths = cfg.resolve_workspace_paths(prefer_drive=False)
+            paths.ensure_dirs()
+
+            handle = ModelRoleHandle(
+                role="primary",
+                model_id=DEFAULT_MODEL_REPO,
+                model=_FakeLlama(),
+                is_gguf=True,
+                quantization="Q2_K",
+            )
+            ckpt_mgr = CheckpointManager(cfg, paths)
+            logger = TelemetryLogger(cfg, paths)
+            trainer = ContinualTrainer(cfg, paths, handle, ckpt_mgr, logger)
+            session = ChatSession(cfg, paths, handle, telemetry_logger=logger)
+
+            reply = session.send_message("Write solve(x)", auto_verify_code=True)
+            self.assertTrue(reply["verification"]["passed"])
+
+            outcome = RefinementOutcome(
+                task_id="t1",
+                prompt="Write solve(x)",
+                best_code="def solve(x):\n    return x",
+                best_reward=0.95,
+                passed=True,
+                chosen_code="def solve(x):\n    return x",
+            )
+            metrics = trainer.train_step([outcome])
+            self.assertEqual(metrics.step, 1)
+            logger.finish()
+
 
 if __name__ == "__main__":
     unittest.main()
