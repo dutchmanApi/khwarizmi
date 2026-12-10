@@ -244,9 +244,12 @@ def cell_chat_with_ai(
     profile: Optional[str] = None,
     use_ui: bool = True,
     use_stub: bool = False,
+    ui_backend: str = "standalone",
+    ui_height: int = 840,
 ) -> Any:
-    """Colab Cell: Launch interactive AI chat (Gradio web UI or terminal REPL)."""
+    """Colab Cell: Launch interactive AI chat (Standalone SSE UI, Gradio UI, or CLI REPL)."""
     from chat.session import launch_gradio_chat, run_cli_chat
+    from chat.web_ui import launch_standalone_ui
     from main import KhwarizmiOrchestrator
 
     orch = KhwarizmiOrchestrator(
@@ -258,7 +261,9 @@ def cell_chat_with_ai(
     )
     session = orch.create_chat_session(use_stub=use_stub)
     if use_ui:
-        return launch_gradio_chat(session, share=True, prevent_thread_lock=False)
+        if ui_backend == "gradio":
+            return launch_gradio_chat(session, share=True, prevent_thread_lock=False)
+        return launch_standalone_ui(session, ui_height=ui_height, show_popout_link=True)
     try:
         run_cli_chat(session)
     finally:

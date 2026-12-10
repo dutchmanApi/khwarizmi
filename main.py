@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from chat.session import ChatSession, launch_gradio_chat, run_cli_chat
+from chat.web_ui import launch_standalone_ui
 from colab_bootstrap import bootstrap_workspace
 from config.model_registry import MODEL_PRESETS, resolve_model_selection
 from models.loader import ModelLoader
@@ -205,7 +206,8 @@ def main() -> None:
         default=None,
         help="Select assistant profile",
     )
-    parser.add_argument("--ui", action="store_true", help="Launch Gradio web chat UI in --mode chat")
+    parser.add_argument("--ui", action="store_true", help="Launch Standalone SSE web chat UI in --mode chat")
+    parser.add_argument("--gradio", action="store_true", help="Use Gradio instead of Standalone SSE UI with --ui")
     parser.add_argument("--tasks", default=None, help="Path to JSONL tasks file for training")
     parser.add_argument("--prompt", default=None, help="Prompt string for infer mode")
     parser.add_argument("--tests", default=None, help="Optional test assertions for infer mode")
@@ -246,7 +248,10 @@ def main() -> None:
         elif args.mode == "chat":
             session = orch.create_chat_session(use_stub=args.stub)
             if args.ui:
-                launch_gradio_chat(session)
+                if args.gradio:
+                    launch_gradio_chat(session)
+                else:
+                    launch_standalone_ui(session, block=True)
             else:
                 run_cli_chat(session)
         elif args.mode == "infer":

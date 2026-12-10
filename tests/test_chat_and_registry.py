@@ -312,6 +312,77 @@ class TestChatAndModelRegistry(unittest.TestCase):
             self.assertIn("[4/4] Running static AST & isolated sandbox verification", final["activity_log"])
             self.assertTrue(final["verification"]["passed"])
 
+    def test_standalone_web_ui_http_and_sse(self) -> None:
+        import urllib.request
+        from chat.session import ChatSession
+        from chat.web_ui import launch_standalone_ui, stop_standalone_ui
+        from models.loader import ModelRoleHandle, StubCausalModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                f"drive:\n  mount_point: {tmp}/no_drive\n  local_fallback_root: {tmp}\ntracking:\n  wandb_mode: disabled\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            paths = cfg.resolve_workspace_paths(prefer_drive=False)
+            paths.ensure_dirs()
+
+            handle = ModelRoleHandle(
+                role="primary",
+                model_id=DEFAULT_MODEL_REPO,
+                model=StubCausalModel(DEFAULT_MODEL_REPO),
+                is_stub=True,
+            )
+            session = ChatSession(cfg, paths, handle, use_stub=True)
+            info = launch_standalone_ui(session, server_port=18181)
+            base_url = info["url"].rstrip("/")
+            try:
+                with urllib.request.urlopen(f"{base_url}/", timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn("Khwarizmi AI Chat", html)
+
+                with urllib.request.urlopen(f"{base_url}/api/status", timeout=5) as resp:
+                    status_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(status_data["status"]["is_stub"])
+
+                req = urllib.request.Request(
+                    f"{base_url}/api/chat",
+                    data=json.dumps({"message": "Write solve(x)", "auto_verify": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                events = []
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    for raw in resp:
+                        line = raw.decode("utf-8").strip()
+                        if line.startswith("data:"):
+                            events.append(json.loads(line[5:]))
+                self.assertTrue(any(e.get("phase") == "planning" for e in events))
+                self.assertTrue(events[-1].get("done"))
+                self.assertTrue(events[-1]["verification"]["passed"])
+
+                save_req = urllib.request.Request(
+                    f"{base_url}/api/chats/save",
+                    data=json.dumps(
+                        {
+                            "mode": "combined",
+                            "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(save_req, timeout=5) as resp:
+                    saved = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("id", saved)
+
+                with urllib.request.urlopen(f"{base_url}/api/chats/export_all.zip", timeout=5) as resp:
+                    zdata = resp.read()
+                self.assertTrue(zdata.startswith(b"PK"))
+            finally:
+                stop_standalone_ui()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -196,7 +196,9 @@ def select_gguf_filename(repo_files: List[str], preferred_quant: str) -> Optiona
     gguf_files = [
         f
         for f in repo_files
-        if f.lower().endswith(".gguf") and "mmproj" not in Path(f).name.lower()
+        if f.lower().endswith(".gguf")
+        and "mmproj" not in Path(f).name.lower()
+        and "imatrix" not in Path(f).name.lower()
     ]
     if not gguf_files:
         return None
