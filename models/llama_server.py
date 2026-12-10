@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 
 def is_valid_gguf(path: Union[str, Path]) -> bool:
@@ -352,6 +352,62 @@ class LlamaServerClient:
             if v is not None and k not in payload:
                 payload[k] = v
         return self._post_json("/v1/chat/completions", payload)
+
+    def stream_chat_completion(
+        self,
+        messages: List[Dict[str, Any]],
+        max_tokens: int = 512,
+        temperature: float = 0.7,
+        top_p: float = 0.95,
+        timeout: int = 300,
+        **kwargs: Any,
+    ) -> Iterator[Dict[str, str]]:
+        """Stream SSE chunks from /v1/chat/completions yielding reasoning and content deltas."""
+        payload: Dict[str, Any] = {
+            "messages": messages,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "stream": True,
+        }
+        for k, v in kwargs.items():
+            if v is not None and k not in payload:
+                payload[k] = v
+
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    body = line[5:].strip()
+                    if body == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(body)
+                    except ValueError:
+                        continue
+                    choices = chunk.get("choices", [])
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {}) or {}
+                    reasoning_delta = delta.get("reasoning_content") or ""
+                    content_delta = delta.get("content") or ""
+                    if reasoning_delta or content_delta:
+                        yield {
+                            "reasoning_delta": str(reasoning_delta),
+                            "content_delta": str(content_delta),
+                        }
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"llama-server HTTP {exc.code} on stream /v1/chat/completions: {err_body}") from exc
 
     def create_completion(
         self,

@@ -276,6 +276,42 @@ class TestChatAndModelRegistry(unittest.TestCase):
             bad.write_bytes(b"GGUF" + b"\x00" * 10)
             self.assertFalse(is_valid_gguf(bad))
 
+    def test_chat_stream_message_logs_planning_thinking_and_verify(self) -> None:
+        from chat.session import ChatSession
+        from models.loader import ModelRoleHandle, StubCausalModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yaml"
+            cfg_path.write_text(
+                f"drive:\n  mount_point: {tmp}/no_drive\n  local_fallback_root: {tmp}\ntracking:\n  wandb_mode: disabled\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            paths = cfg.resolve_workspace_paths(prefer_drive=False)
+            paths.ensure_dirs()
+
+            handle = ModelRoleHandle(
+                role="primary",
+                model_id=DEFAULT_MODEL_REPO,
+                model=StubCausalModel(DEFAULT_MODEL_REPO),
+                is_stub=True,
+            )
+            session = ChatSession(cfg, paths, handle, use_stub=True)
+            events = list(session.stream_message("Write solve(x)", auto_verify_code=True, emit_interval_s=0.0))
+
+            phases = [e["phase"] for e in events]
+            self.assertIn("planning", phases)
+            self.assertIn("thinking", phases)
+            self.assertIn("answering", phases)
+            self.assertIn("verifying", phases)
+            self.assertEqual(phases[-1], "done")
+
+            final = events[-1]
+            self.assertIn("[1/4] Planning", final["activity_log"])
+            self.assertIn("[2/4] Reasoning & synthesis", final["activity_log"])
+            self.assertIn("[4/4] Running static AST & isolated sandbox verification", final["activity_log"])
+            self.assertTrue(final["verification"]["passed"])
+
 
 if __name__ == "__main__":
     unittest.main()

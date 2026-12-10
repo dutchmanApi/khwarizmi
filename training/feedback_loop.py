@@ -210,8 +210,10 @@ class ClosedLoopRefiner:
         group_candidates: List[Dict[str, Any]] = []
 
         # Initial group generation (k=1 for SFT/greedy, k=G for GRPO)
+        print(f"[Task:{tid}] Planning & synthesizing {group_k} initial candidate(s)...", flush=True)
         init_prompt = self._build_initial_prompt(task_prompt)
         for sample_idx in range(group_k):
+            print(f"[Task:{tid}] Generating candidate {sample_idx + 1}/{group_k}...", flush=True)
             temp = self.config.models.temperature if sample_idx == 0 else max(0.3, self.config.models.temperature)
             raw = self.primary_model.generate(
                 init_prompt,
@@ -221,8 +223,13 @@ class ClosedLoopRefiner:
             )
             code = extract_python_code(raw)
             reasoning = extract_reasoning_trace(raw)
+            print(f"[Task:{tid}] Validating candidate {sample_idx + 1}/{group_k} in sandbox...", flush=True)
             report = self.validator.validate(task_prompt, code, tests=tests)
             reward = self.compute_reward(task_prompt, code, report)
+            print(
+                f"[Task:{tid}] Candidate {sample_idx + 1}/{group_k} -> passed={report.passed}, reward={reward.total_reward}",
+                flush=True,
+            )
             attempt = CandidateAttempt(
                 attempt_index=len(attempts),
                 raw_response=raw,
@@ -248,6 +255,10 @@ class ClosedLoopRefiner:
             if current_best.report.passed and current_best.reward.total_reward >= 0.9:
                 break
 
+            print(
+                f"[Task:{tid}] Refinement {refine_step}/{max_steps - 1}: analyzing diagnostics and repairing faults...",
+                flush=True,
+            )
             ref_prompt = self._build_refinement_prompt(
                 task_prompt,
                 current_best.code,
@@ -264,6 +275,10 @@ class ClosedLoopRefiner:
             reasoning = extract_reasoning_trace(raw)
             report = self.validator.validate(task_prompt, code, tests=tests)
             reward = self.compute_reward(task_prompt, code, report)
+            print(
+                f"[Task:{tid}] Refinement {refine_step} -> passed={report.passed}, reward={reward.total_reward}",
+                flush=True,
+            )
             attempt = CandidateAttempt(
                 attempt_index=len(attempts),
                 raw_response=raw,

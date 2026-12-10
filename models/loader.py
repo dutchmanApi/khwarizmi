@@ -10,7 +10,7 @@ import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from config.model_registry import (
     get_best_profiles,
@@ -204,6 +204,84 @@ class ModelRoleHandle:
             temperature=temperature,
             top_p=top_p,
         )
+
+    def stream_chat(
+        self,
+        messages: List[Dict[str, str]],
+        max_new_tokens: int = 1024,
+        temperature: float = 0.2,
+        top_p: float = 0.95,
+    ) -> Iterator[Dict[str, str]]:
+        """Stream incremental reasoning/content chunks across Stub, GGUF, or HF backends."""
+        if self.is_stub or isinstance(self.model, StubCausalModel):
+            last_user = next(
+                (m.get("content", "") for m in reversed(messages) if m.get("role") == "user"),
+                "",
+            )
+            yield {
+                "reasoning_delta": f"Planning solution for: {last_user[:120]}...",
+                "content_delta": "",
+            }
+            full_reply = self.model.chat(
+                messages,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+            )
+            yield {"reasoning_delta": "", "content_delta": full_reply}
+            return
+
+        if self.is_gguf:
+            if hasattr(self.model, "stream_chat_completion"):
+                yielded = False
+                for chunk in self.model.stream_chat_completion(
+                    messages=messages,
+                    max_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                ):
+                    yielded = True
+                    yield chunk
+                if yielded:
+                    return
+
+            try:
+                stream_iter = self.model.create_chat_completion(
+                    messages=messages,
+                    max_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stream=True,
+                )
+                if isinstance(stream_iter, dict):
+                    choices = stream_iter.get("choices", [])
+                    if choices:
+                        msg = choices[0].get("message", {}) or {}
+                        r_full = msg.get("reasoning_content") or ""
+                        c_full = msg.get("content") or ""
+                        if r_full or c_full:
+                            yield {"reasoning_delta": str(r_full), "content_delta": str(c_full)}
+                    return
+                for chunk in stream_iter:
+                    choices = chunk.get("choices", []) if isinstance(chunk, dict) else []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta", {}) or {}
+                    r_del = delta.get("reasoning_content") or ""
+                    c_del = delta.get("content") or ""
+                    if r_del or c_del:
+                        yield {"reasoning_delta": str(r_del), "content_delta": str(c_del)}
+                return
+            except TypeError:
+                pass
+
+        reply = self.chat(
+            messages,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+        )
+        yield {"reasoning_delta": "", "content_delta": reply}
 
     def unload(self) -> None:
         """Release underlying model resources and close llama-server if active."""

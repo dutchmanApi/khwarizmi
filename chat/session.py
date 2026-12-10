@@ -6,10 +6,11 @@ import gc
 import inspect
 import json
 import socket
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from config.model_registry import (
     DEFAULT_MODEL_PRESET,
@@ -180,47 +181,157 @@ class ChatSession:
         report = self.validator.validate(prompt=prompt or "verify snippet", code=code, tests=tests)
         return report.to_dict()
 
+    def stream_message(
+        self,
+        user_message: str,
+        auto_verify_code: bool = False,
+        emit_interval_s: float = 0.2,
+    ) -> Iterator[Dict[str, Any]]:
+        """Stream live planning, thinking, generation, and sandbox verification progress."""
+        text = user_message.strip()
+        if not text:
+            raise ValueError("User message cannot be empty.")
+
+        start = time.perf_counter()
+        log_entries: List[str] = []
+
+        def _log(msg: str) -> str:
+            ts = datetime.now().strftime("%H:%M:%S")
+            elapsed = time.perf_counter() - start
+            line = f"[{ts}] (+{elapsed:.1f}s) {msg}"
+            log_entries.append(line)
+            print(f"[Chat] {line}", flush=True)
+            return "\n".join(log_entries)
+
+        self.messages.append({"role": "user", "content": text})
+        self._record_turn("user", text)
+
+        _log(
+            f"[1/4] Planning: profile='{self.active_profile}', model='{self.primary_model.model_id}', "
+            f"history={len(self.messages) - 1} msgs"
+        )
+        yield {
+            "done": False,
+            "phase": "planning",
+            "thinking": "",
+            "partial_reply": "",
+            "reply": "",
+            "activity_log": "\n".join(log_entries),
+            "extracted_code": "",
+            "verification": None,
+        }
+
+        _log("[2/4] Reasoning & synthesis started...")
+        thinking_parts: List[str] = []
+        content_parts: List[str] = []
+        thinking_started = False
+        answering_started = False
+        last_emit = time.perf_counter()
+
+        for chunk in self.primary_model.stream_chat(
+            self._build_conversation_messages(),
+            max_new_tokens=self.max_tokens,
+            temperature=self.temperature,
+            top_p=self.config.models.top_p,
+        ):
+            r_del = chunk.get("reasoning_delta", "")
+            c_del = chunk.get("content_delta", "")
+            if r_del:
+                thinking_parts.append(r_del)
+                if not thinking_started:
+                    thinking_started = True
+                    _log("AI is thinking / planning steps...")
+            if c_del:
+                content_parts.append(c_del)
+                if not answering_started:
+                    answering_started = True
+                    _log(
+                        f"[3/4] Writing final response (thinking chars={sum(len(p) for p in thinking_parts)})..."
+                    )
+
+            now = time.perf_counter()
+            if (now - last_emit) >= emit_interval_s or (not thinking_started and r_del) or (not answering_started and c_del):
+                last_emit = now
+                cur_think = "".join(thinking_parts)
+                cur_content = "".join(content_parts)
+                yield {
+                    "done": False,
+                    "phase": "answering" if answering_started else "thinking",
+                    "thinking": cur_think,
+                    "partial_reply": cur_content,
+                    "reply": cur_content,
+                    "activity_log": "\n".join(log_entries),
+                    "extracted_code": "",
+                    "verification": None,
+                }
+
+        thinking_full = "".join(thinking_parts).strip()
+        reply = "".join(content_parts).strip()
+        if not reply and thinking_full:
+            reply = f"[Reasoning]\n{thinking_full}"
+
+        self.messages.append({"role": "assistant", "content": reply})
+
+        extracted = extract_python_code(reply)
+        has_code_fence = "```" in reply
+        if has_code_fence and extracted:
+            self.last_generated_code = extracted
+
+        verification: Optional[Dict[str, Any]] = None
+        if auto_verify_code and self.enable_tools and "```python" in reply.lower() and extracted:
+            _log("[4/4] Running static AST & isolated sandbox verification on generated Python...")
+            yield {
+                "done": False,
+                "phase": "verifying",
+                "thinking": thinking_full,
+                "partial_reply": reply,
+                "reply": reply,
+                "activity_log": "\n".join(log_entries),
+                "extracted_code": extracted,
+                "verification": None,
+            }
+            verification = self.verify_code(extracted, prompt=text)
+            sbx = verification.get("sandbox") or {}
+            _log(
+                f"Sandbox result: passed={verification['passed']}, "
+                f"score={verification['overall_score']}, duration={sbx.get('duration_ms', 0)}ms"
+            )
+        else:
+            _log("[4/4] Sandbox verification skipped (no auto-verify Python block).")
+
+        _log(f"Completed turn (reply={len(reply)} chars).")
+        self._record_turn(
+            "assistant",
+            reply,
+            metadata={
+                "verification_passed": verification["passed"] if verification else None,
+                "thinking_chars": len(thinking_full),
+                "activity_log": log_entries,
+            },
+        )
+        yield {
+            "done": True,
+            "phase": "done",
+            "thinking": thinking_full,
+            "partial_reply": reply,
+            "reply": reply,
+            "model_id": self.primary_model.model_id,
+            "profile": self.active_profile,
+            "activity_log": "\n".join(log_entries),
+            "extracted_code": extracted if has_code_fence else "",
+            "verification": verification,
+        }
+
     def send_message(
         self,
         user_message: str,
         auto_verify_code: bool = False,
     ) -> Dict[str, Any]:
         """Send a user turn, get assistant reply, and optionally run sandbox verification."""
-        text = user_message.strip()
-        if not text:
-            raise ValueError("User message cannot be empty.")
-
-        self.messages.append({"role": "user", "content": text})
-        self._record_turn("user", text)
-
-        reply = self.primary_model.chat(
-            self._build_conversation_messages(),
-            max_new_tokens=self.max_tokens,
-            temperature=self.temperature,
-            top_p=self.config.models.top_p,
-        )
-        self.messages.append({"role": "assistant", "content": reply})
-
-        extracted = extract_python_code(reply)
-        if "```" in reply and extracted:
-            self.last_generated_code = extracted
-
-        verification: Optional[Dict[str, Any]] = None
-        if auto_verify_code and self.enable_tools and "```python" in reply.lower() and extracted:
-            verification = self.verify_code(extracted, prompt=text)
-
-        self._record_turn(
-            "assistant",
-            reply,
-            metadata={"verification_passed": verification["passed"]} if verification else None,
-        )
-        return {
-            "reply": reply,
-            "model_id": self.primary_model.model_id,
-            "profile": self.active_profile,
-            "extracted_code": extracted if "```" in reply else "",
-            "verification": verification,
-        }
+        final_event: Dict[str, Any] = {}
+        for event in self.stream_message(user_message, auto_verify_code=auto_verify_code):
+            final_event = event
+        return final_event
 
     def clear(self) -> None:
         """Reset conversation history for a fresh chat."""
@@ -303,9 +414,11 @@ def run_cli_chat(session: ChatSession) -> None:
             print(json.dumps(v_res, indent=2))
             continue
 
-        out = session.send_message(user_input, auto_verify_code=session.enable_tools)
+        out: Dict[str, Any] = {}
+        for event in session.stream_message(user_input, auto_verify_code=session.enable_tools):
+            out = event
         print(f"\nAI ({out['profile']})>\n{out['reply']}\n")
-        if out["verification"] is not None:
+        if out.get("verification") is not None:
             v = out["verification"]
             print(
                 f"[Sandbox] passed={v['passed']} | overall_score={v['overall_score']} | "
@@ -385,19 +498,34 @@ def launch_gradio_chat(
             f"**Profile:** `{s['profile']}` (`ctx={s['ctx_size']}`, `temp={s['temperature']}`, `tools={s['enable_tools']}`)"
         )
 
-    def _on_model_change(preset_key: str) -> str:
-        session.switch_model(preset_key)
-        return _status_markdown()
+    def _on_model_change(preset_key: str):
+        yield f"**Status:** `⏳ Switching model to {preset_key}...`", f"[{datetime.now().strftime('%H:%M:%S')}] Switching model to '{preset_key}'..."
+        res = session.switch_model(preset_key)
+        yield _status_markdown(), f"[{datetime.now().strftime('%H:%M:%S')}] Loaded model '{res['repo']}' ({res['quant']})."
 
-    def _on_profile_change(profile_key: str, auto_switch_model: bool) -> Tuple[str, float, int, bool, str]:
+    def _on_profile_change(profile_key: str, auto_switch_model: bool) -> Tuple[str, float, int, bool, str, str]:
         cfg = session.set_profile(profile_key, apply_recommended_model=auto_switch_model)
+        log_msg = f"[{datetime.now().strftime('%H:%M:%S')}] Switched profile to '{profile_key}' (ctx={cfg['ctx_size']}, temp={cfg['temperature']})."
         return (
             _status_markdown(),
             float(cfg["temperature"]),
             int(cfg["max_tokens"]),
             bool(cfg["enable_tools"]),
             session.active_preset,
+            log_msg,
         )
+
+    def _format_history_with_pending(
+        base_history: List[Any],
+        user_msg: str,
+        assistant_text: str,
+    ) -> List[Any]:
+        if supports_messages_dict:
+            return list(base_history) + [
+                {"role": "user", "content": user_msg},
+                {"role": "assistant", "content": assistant_text},
+            ]
+        return list(base_history) + [[user_msg, assistant_text]]
 
     def _on_send(
         message: str,
@@ -406,37 +534,61 @@ def launch_gradio_chat(
         max_tok: int,
         tools_on: bool,
         auto_verify: bool,
-    ) -> Tuple[str, List[Any], str]:
+    ):
         if not message.strip():
-            return "", chat_history, ""
+            yield "", chat_history, "Waiting for prompt...", ""
+            return
         session.temperature = float(temp)
         session.max_tokens = int(max_tok)
         session.enable_tools = bool(tools_on)
 
-        out = session.send_message(message, auto_verify_code=auto_verify)
-        if supports_messages_dict:
-            chat_history = list(chat_history) + [
-                {"role": "user", "content": message},
-                {"role": "assistant", "content": out["reply"]},
-            ]
-        else:
-            chat_history = list(chat_history) + [[message, out["reply"]]]
+        base_history = list(chat_history)
+        for event in session.stream_message(message, auto_verify_code=auto_verify):
+            phase = event["phase"]
+            thinking = event.get("thinking", "")
+            partial = event.get("partial_reply", "")
+            log_text = event.get("activity_log", "")
 
-        verif_text = (
-            json.dumps(out["verification"], indent=2)
-            if out["verification"] is not None
-            else "No sandbox verification run for this turn."
-        )
-        return "", chat_history, verif_text
+            if not event["done"]:
+                if partial:
+                    bubble = partial
+                elif thinking:
+                    tail = thinking[-600:]
+                    bubble = f"💭 **Planning & Thinking...**\n\n```\n{tail}\n```"
+                elif phase == "verifying":
+                    bubble = f"{partial}\n\n⏳ *Running sandbox verification...*"
+                else:
+                    bubble = f"⏳ *[{phase}] Preparing response...*"
+                yield "", _format_history_with_pending(base_history, message, bubble), log_text, ""
+            else:
+                final_reply = event["reply"]
+                if thinking and "[Reasoning]" not in final_reply:
+                    final_reply = (
+                        f"<details>\n<summary>💭 AI Planning / Reasoning ({len(thinking)} chars)</summary>\n\n"
+                        f"{thinking}\n\n</details>\n\n{final_reply}"
+                    )
+                verif_text = (
+                    json.dumps(event["verification"], indent=2)
+                    if event["verification"] is not None
+                    else "No sandbox verification run for this turn."
+                )
+                yield (
+                    "",
+                    _format_history_with_pending(base_history, message, final_reply),
+                    log_text,
+                    verif_text,
+                )
 
-    def _on_verify_last() -> str:
+    def _on_verify_last() -> Tuple[str, str]:
         if not session.last_generated_code:
-            return "No generated Python code block available to verify."
-        return json.dumps(session.verify_code(session.last_generated_code), indent=2)
+            return "No generated Python code block available to verify.", "No code block to verify."
+        res = session.verify_code(session.last_generated_code)
+        log_msg = f"[{datetime.now().strftime('%H:%M:%S')}] Manual sandbox verification: passed={res['passed']}, score={res['overall_score']}."
+        return json.dumps(res, indent=2), log_msg
 
-    def _on_clear() -> Tuple[List[Any], str]:
+    def _on_clear() -> Tuple[List[Any], str, str]:
         session.clear()
-        return [], ""
+        return [], "Conversation cleared. Ready.", ""
 
     with gr.Blocks(title="Khwarizmi AI Chat") as demo:
         gr.Markdown("# Khwarizmi AI Chat & Verification Console")
@@ -464,7 +616,7 @@ def launch_gradio_chat(
             tools_chk = gr.Checkbox(value=session.enable_tools, label="Enable Sandbox Tools")
             auto_verify_chk = gr.Checkbox(value=True, label="Auto-verify Python blocks")
 
-        chatbot_kwargs: Dict[str, Any] = {"label": "Conversation", "height": 440}
+        chatbot_kwargs: Dict[str, Any] = {"label": "Conversation", "height": 420}
         if "type" in chatbot_params:
             chatbot_kwargs["type"] = "messages"
         chatbot = gr.Chatbot(**chatbot_kwargs)
@@ -478,26 +630,35 @@ def launch_gradio_chat(
             verify_btn = gr.Button("Verify Last Code in Sandbox")
             clear_btn = gr.Button("Clear Chat")
 
+        activity_box = gr.Textbox(
+            value="Ready. Send a message to see live AI planning, thinking, and verification logs.",
+            label="AI Activity & Planning Log (Live)",
+            lines=6,
+            interactive=False,
+        )
         verif_out = gr.Code(label="Sandbox Verification Output", language="json")
 
-        model_dd.change(_on_model_change, inputs=[model_dd], outputs=[status_md])
+        model_dd.change(_on_model_change, inputs=[model_dd], outputs=[status_md, activity_box])
         profile_dd.change(
             _on_profile_change,
             inputs=[profile_dd, auto_model_chk],
-            outputs=[status_md, temp_slider, max_tok_slider, tools_chk, model_dd],
+            outputs=[status_md, temp_slider, max_tok_slider, tools_chk, model_dd, activity_box],
         )
         send_btn.click(
             _on_send,
             inputs=[msg_box, chatbot, temp_slider, max_tok_slider, tools_chk, auto_verify_chk],
-            outputs=[msg_box, chatbot, verif_out],
+            outputs=[msg_box, chatbot, activity_box, verif_out],
         )
         msg_box.submit(
             _on_send,
             inputs=[msg_box, chatbot, temp_slider, max_tok_slider, tools_chk, auto_verify_chk],
-            outputs=[msg_box, chatbot, verif_out],
+            outputs=[msg_box, chatbot, activity_box, verif_out],
         )
-        verify_btn.click(_on_verify_last, outputs=[verif_out])
-        clear_btn.click(_on_clear, outputs=[chatbot, verif_out])
+        verify_btn.click(_on_verify_last, outputs=[verif_out, activity_box])
+        clear_btn.click(_on_clear, outputs=[chatbot, activity_box, verif_out])
+
+    if hasattr(demo, "queue"):
+        demo.queue()
 
     chosen_port = _find_free_port(server_port or 7860)
     launch_params = inspect.signature(demo.launch).parameters
